@@ -1,0 +1,9 @@
+# Training stack (tested on RTX 4070, CUDA 13.3 driver, Python 3.12).
+# On a host whose driver only supports CUDA 12.x, replace jax[cuda13] with jax[cuda12]==0.12.1.
+jax[cuda13]==0.12.1
+flax==0.12.12
+optax==0.2.9
+mctx==0.0.71
+chex==0.1.92
+pgx==2.6.0
+numpy==2.5.5
