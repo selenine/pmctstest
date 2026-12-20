@@ -40,9 +40,10 @@ IN_FEATURES = 119
 
 @dataclass(frozen=True)
 class ModelConfig:
-    d_model: int = 256
-    n_layers: int = 16
-    n_heads: int = 8
+    # must match the CUDA build (cuda/Makefile D, L; heads of 32): 128 x 4 layers = 1.17M params
+    d_model: int = 128
+    n_layers: int = 4
+    n_heads: int = 4
     mlp_ratio: int = 2
     omega_rank: int = 16          # low-rank omega projection (paper's stability fix)
     decay_bias_init: float = 3.0  # f = sigmoid(3) ~ 0.95 per square at init

@@ -4,3 +4,5 @@ train/runs/
 runs/
 *.pkl
 build/
+.venv/
+fastchess/
