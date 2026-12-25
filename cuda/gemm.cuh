@@ -1,6 +1,7 @@
 // Thin cublasLt wrapper with an algorithm cache, plus row-major "linear layer" helpers.
 #pragma once
 #include <cublasLt.h>
+#include <cuda/std/chrono>
 #include <cuda_bf16.h>
 #include <cstring>
 #include <map>
@@ -20,7 +21,7 @@ typedef __nv_bfloat16 bf16;
 
 // bias has the same type as D
 __global__ void add_bias_k(void* D, cudaDataType dt, int m, int n, int ldd, const void* bias) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i >= (long)m * n) return;
   const int r = (int)(i % m), c = (int)(i / m);
   if (dt == CUDA_R_32F) ((float*)D)[(long)c * ldd + r] += ((const float*)bias)[r];
@@ -33,7 +34,7 @@ __global__ void add_bias_k(void* D, cudaDataType dt, int m, int n, int ldd, cons
 enum class Epi { NONE = 0, BIAS = 1, GELU_BIAS = 2, GELU_AUX_BIAS = 3 };
 
 __global__ void gelu_fallback_k(bf16* D, bf16* aux, int m, int n, int ldd) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i >= (long)m * n) return;
   const int r = (int)(i % m), c = (int)(i / m);
   const float x = __bfloat162float(D[(long)c * ldd + r]);
@@ -45,7 +46,8 @@ __global__ void gelu_fallback_k(bf16* D, bf16* aux, int m, int n, int ldd) {
 struct Gemm {
   cublasLtHandle_t lt{};
   size_t wsz = 64ull << 20;
-  std::map<cudaStream_t, void*> wss;  // one cuBLASLt workspace per stream (concurrent forwards)
+  // one cuBLASLt workspace per stream (concurrent forwards)
+  std::map<cudaStream_t, cuda::device_buffer<std::byte>> wss;
   struct Entry {
     cublasLtMatmulDesc_t desc;
     cublasLtMatrixLayout_t a, b, c;
@@ -64,7 +66,7 @@ struct Gemm {
 
   // Column-major D[m,n] = op(A)[m,k] * op(B)[k,n] (+ beta * D) (+ bias[m]); all fp32 accumulate.
   // GELU epilogues (bf16 D only): D = gelu(AB + bias); GELU_AUX_BIAS also stores AB + bias to aux.
-  void run(cudaStream_t s, bool ta, bool tb, int m, int n, int k, const void* A, cudaDataType at, int lda,
+  void run(cuda::stream_ref s, bool ta, bool tb, int m, int n, int k, const void* A, cudaDataType at, int lda,
            const void* B, cudaDataType bt, int ldb, void* D, cudaDataType dt, int ldd, float beta,
            const void* bias, Epi epi = Epi::NONE, void* aux = nullptr) {
     if (m == 0 || n == 0) return;
@@ -77,44 +79,33 @@ struct Gemm {
     if (e.fused && epi == Epi::GELU_AUX_BIAS)
       CKB(cublasLtMatmulDescSetAttribute(e.desc, CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER, &aux, sizeof(aux)));
     const float alpha = 1.f;
-    auto wit = wss.find(s);
-    if (wit == wss.end()) {
-      void* p;
-      CK(cudaMalloc(&p, wsz));
-      wit = wss.emplace(s, p).first;
-    }
-    void* ws = wit->second;
+    auto wit = wss.find(s.get());
+    if (wit == wss.end()) wit = wss.emplace(s.get(), device_array<std::byte>(s, wsz)).first;
+    void* ws = wit->second.data();
     if (!e.tuned) {
       // first use: time the heuristic's candidates on the real operands (only when D is not an
       // accumulator, so the trial runs are harmless) and keep the fastest
       e.tuned = true;
       if (beta == 0.f && e.ncand > 1 && (long)m * n * k > (1l << 26)) {
-        cudaEvent_t e0, e1;
-        CK(cudaEventCreate(&e0));
-        CK(cudaEventCreate(&e1));
-        float best = 1e30f;
+        auto best = cuda::std::chrono::nanoseconds::max();
         for (int i = 0; i < e.ncand; i++) {
-          if (cublasLtMatmul(lt, e.desc, &alpha, A, e.a, B, e.b, &beta, D, e.c, D, e.c, &e.cand[i], ws, wsz, s) !=
+          if (cublasLtMatmul(lt, e.desc, &alpha, A, e.a, B, e.b, &beta, D, e.c, D, e.c, &e.cand[i], ws, wsz, s.get()) !=
               CUBLAS_STATUS_SUCCESS)
             continue;
-          CK(cudaEventRecord(e0, s));
+          const cuda::timed_event e0 = s.record_timed_event();
           for (int r = 0; r < 3; r++)
-            cublasLtMatmul(lt, e.desc, &alpha, A, e.a, B, e.b, &beta, D, e.c, D, e.c, &e.cand[i], ws, wsz, s);
-          CK(cudaEventRecord(e1, s));
-          CK(cudaEventSynchronize(e1));
-          float ms;
-          CK(cudaEventElapsedTime(&ms, e0, e1));
-          if (ms < best) { best = ms; e.algo = e.cand[i]; }
+            cublasLtMatmul(lt, e.desc, &alpha, A, e.a, B, e.b, &beta, D, e.c, D, e.c, &e.cand[i], ws, wsz, s.get());
+          const cuda::timed_event e1 = s.record_timed_event();
+          e1.sync();
+          if (const auto t = e1 - e0; t < best) { best = t; e.algo = e.cand[i]; }
         }
-        CK(cudaEventDestroy(e0));
-        CK(cudaEventDestroy(e1));
       }
     }
-    CKB(cublasLtMatmul(lt, e.desc, &alpha, A, e.a, B, e.b, &beta, D, e.c, D, e.c, &e.algo, ws, wsz, s));
+    CKB(cublasLtMatmul(lt, e.desc, &alpha, A, e.a, B, e.b, &beta, D, e.c, D, e.c, &e.algo, ws, wsz, s.get()));
     if (!e.fused) {
-      if (bias) add_bias_k<<<cdiv((long)m * n, 256), 256, 0, s>>>(D, dt, m, n, ldd, bias);
+      if (bias) cuda::launch(s, cuda::distribute<256>((long)m * n), add_bias_k, D, dt, m, n, ldd, bias);
       if (epi == Epi::GELU_BIAS || epi == Epi::GELU_AUX_BIAS)
-        gelu_fallback_k<<<cdiv((long)m * n, 256), 256, 0, s>>>((bf16*)D, (bf16*)aux, m, n, ldd);
+        cuda::launch(s, cuda::distribute<256>((long)m * n), gelu_fallback_k, (bf16*)D, (bf16*)aux, m, n, ldd);
     }
   }
 
@@ -184,18 +175,18 @@ struct Gemm {
 
 // Row-major helpers. X[R,K] * W[K,N] -> Y[R,N]; W stored row-major [K,N] (flax kernel layout).
 // ldx/ldy are row strides in elements (default dense).
-inline void linear_fwd(Gemm& g, cudaStream_t s, int R, int K, int N, const void* X, cudaDataType xt, int ldx,
+inline void linear_fwd(Gemm& g, cuda::stream_ref s, int R, int K, int N, const void* X, cudaDataType xt, int ldx,
                        const void* W, cudaDataType wt, void* Y, cudaDataType yt, int ldy, const void* bias,
                        float beta = 0.f, Epi epi = Epi::NONE, void* aux = nullptr) {
   g.run(s, false, false, N, R, K, W, wt, N, X, xt, ldx, Y, yt, ldy, beta, bias, epi, aux);
 }
 // dX[R,K] = dY[R,N] * W^T
-inline void linear_dx(Gemm& g, cudaStream_t s, int R, int K, int N, const void* dY, cudaDataType yt, int ldy,
+inline void linear_dx(Gemm& g, cuda::stream_ref s, int R, int K, int N, const void* dY, cudaDataType yt, int ldy,
                       const void* W, cudaDataType wt, void* dX, cudaDataType xt, int ldx, float beta = 0.f) {
   g.run(s, true, false, K, R, N, W, wt, N, dY, yt, ldy, dX, xt, ldx, beta, nullptr);
 }
 // dW[K,N] = X^T * dY (fp32 out)
-inline void linear_dw(Gemm& g, cudaStream_t s, int R, int K, int N, const void* X, cudaDataType xt, int ldx,
+inline void linear_dw(Gemm& g, cuda::stream_ref s, int R, int K, int N, const void* X, cudaDataType xt, int ldx,
                       const void* dY, cudaDataType yt, int ldy, float* dW, float beta = 0.f) {
   g.run(s, false, true, N, K, R, dY, yt, ldy, X, xt, ldx, dW, CUDA_R_32F, N, beta, nullptr);
 }

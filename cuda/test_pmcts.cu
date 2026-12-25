@@ -218,7 +218,9 @@ static std::string path_of(const std::vector<int>& parent, const std::vector<int
 
 // brute-force repetition counts (full walk to the root + whole game history) vs history_counts
 __global__ void check_history_k(Trees T, int* bad, int* checked, int* deep) {
-  const int g = blockIdx.y, node = blockIdx.x * blockDim.x + threadIdx.x;
+  const int g = (int)cuda::block.index(cuda::grid).y,
+            node = cuda::block.index(cuda::grid).x * cuda::gpu_thread.count_as<int>(cuda::block) +
+                   block_thread();
   if (node >= T.nnodes[g]) return;
   const long nb = (long)g * T.NC;
   uint64_t hs[8];
@@ -242,28 +244,29 @@ __global__ void check_history_k(Trees T, int* bad, int* checked, int* deep) {
     for (int t = gh.hist_start; t < gh.cur.step; t++) c += gh.hashes[t] == rh[i];
     nb_bad += c != cnt[i];
   }
-  atomicAdd(checked, 1);
-  if (nb_bad) atomicAdd(bad, 1);
-  if (dnode >= 8) atomicAdd(deep, 1);
+  fetch_add(*checked, 1);
+  if (nb_bad) fetch_add(*bad, 1);
+  if (dnode >= 8) fetch_add(*deep, 1);
 }
 
 // the observations and cache keys that expand_k queued vs the serial node_obs / obs_key
 __global__ void check_obs_k(Trees T, int* bad, int* checked, int* reps) {
-  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  const int slot = cuda::gpu_thread.rank_as<int>(cuda::grid);
   if (slot >= T.counters[1]) return;
   ObsC o;
   node_obs(T, T.ev_tree[slot], T.ev_node[slot], o);
   const uint8_t *a = (const uint8_t*)&o, *b = (const uint8_t*)&T.ev_obs[slot];
   bool same = T.ev_key[slot] == obs_key(o);
   for (int i = 0; i < (int)sizeof(ObsC); i++) same &= a[i] == b[i];
-  atomicAdd(checked, 1);
-  if (!same) atomicAdd(bad, 1);
-  if (o.rep1) atomicAdd(reps, 1);
+  fetch_add(*checked, 1);
+  if (!same) fetch_add(*bad, 1);
+  if (o.rep1) fetch_add(*reps, 1);
 }
 
 int main() {
   setenv("CUDA_MODULE_LOADING", "EAGER", 0);  // no kernel loading while Flow's workers are resident
   // positions: start, random openings, a mate-in-1 for the side to move, a few random middlegames
+  const cuda::stream st{DEVICE};
   const int G = 16;  // trees 12..15 repeat the games of trees 0, 2, 6, 7 (NN-cache hits)
   std::vector<GameHist> games(G);
   std::mt19937_64 rng(5);
@@ -296,10 +299,10 @@ int main() {
     Search S;
     S.fake = true;
     const int NC = 1 + C.N * (2 * C.M + 1), EC = NC * 218;
-    S.init(nullptr, G, C, NC, EC, 1234 + N, N == 1 ? 0 : N == 4 ? 3 : 5);
+    S.init(st, nullptr, G, C, NC, EC, 1234 + N, N == 1 ? 0 : N == 4 ? 3 : 5);
     S.enable_cache(14);
     std::vector<GameHist> gm = games;
-    CK(cudaMemcpy(S.T.games, gm.data(), sizeof(GameHist) * G, cudaMemcpyHostToDevice));
+    upload(st, gm, S.T.games);
     std::vector<RTree> R(G);
     for (int g = 0; g < G; g++) {
       R[g].game = &gm[g];
@@ -315,7 +318,6 @@ int main() {
         S.iterate();
         for (int g = 0; g < G; g++) R[g].iteration(g, sd);
       }
-      CK(cudaDeviceSynchronize());
     };
     // GPU tree dump + node-by-node comparison (matched by action path)
     std::vector<int> nnodes(G);
@@ -323,21 +325,18 @@ int main() {
     std::vector<int16_t> nedge, eact;
     auto dump = [&]() {
       const long NN = (long)G * NC, NE = (long)G * EC;
-      parent.resize(NN); edge0.resize(NN); echild.resize(NE); npass.resize(NN); nedge.resize(NN); eact.resize(NE);
-      CK(cudaMemcpy(parent.data(), S.T.parent, NN * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(edge0.data(), S.T.edge0, NN * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(nedge.data(), S.T.nedge, NN * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(eact.data(), S.T.eact, NE * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(echild.data(), S.T.echild, NE * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(npass.data(), S.T.npass, NN * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(nnodes.data(), S.T.nnodes, G * 4, cudaMemcpyDeviceToHost));
+      parent = download(st, S.T.parent, NN);
+      edge0 = download(st, S.T.edge0, NN);
+      nedge = download(st, S.T.nedge, NN);
+      eact = download(st, S.T.eact, NE);
+      echild = download(st, S.T.echild, NE);
+      npass = download(st, S.T.npass, NN);
+      nnodes = download(st, S.T.nnodes, G);
     };
     auto compare = [&](const char* what) {
       dump();
       const long NN = (long)G * NC;
-      std::vector<float> v(NN), Mm(NN);
-      CK(cudaMemcpy(v.data(), S.T.v, NN * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(Mm.data(), S.T.Mm, NN * 4, cudaMemcpyDeviceToHost));
+      const std::vector<float> v = download(st, S.T.v, NN), Mm = download(st, S.T.Mm, NN);
       double max_dv = 0, max_dm = 0;
       int node_mismatch = 0, pass_mismatch = 0, total = 0;
       for (int g = 0; g < G; g++) {
@@ -411,19 +410,19 @@ int main() {
         R[g].evaluate(0);
       }
     }
-    CK(cudaMemcpy(S.T.games, gm.data(), sizeof(GameHist) * G, cudaMemcpyHostToDevice));
+    upload(st, gm, S.T.games);
     S.reroot(nr);
-    CK(cudaDeviceSynchronize());
     compare("after re-rooting:");
     iterate_both(C.M);
     compare("re-rooted + M more:");
     printf("  NN-cache hits: %llu of %ld evaluations\n", S.cache_hits(), S.evals + (long)S.cache_hits());
     {
-      int* dc = dalloc<int>(3);
-      CK(cudaMemset(dc, 0, 12));
-      check_history_k<<<dim3(cdiv(NC, 128), G), 128>>>(S.T, dc, dc + 1, dc + 2);
+      DeviceMemory mem(st);
+      int* dc = mem.alloc<int>(3, 0);
+      cuda::launch(st, cuda::make_config(cuda::block_dims<128>(), cuda::grid_dims(dim3(cdiv(NC, 128), G))),
+                   check_history_k, S.T, dc, dc + 1, dc + 2);
       int hc[3];
-      CK(cudaMemcpy(hc, dc, 12, cudaMemcpyDeviceToHost));
+      download(st, dc, 3, hc);
       const bool ok = hc[0] == 0;
       all_ok &= ok;
       printf("  repetition counts vs full walk: %d nodes (%d deeper than 8), %d mismatches  %s\n", hc[1], hc[2], hc[0],
@@ -443,25 +442,22 @@ int main() {
       std::vector<uint8_t> term;
       std::vector<std::string> path;
     };
-    auto dump1 = [](Search& S, int NC, int EC) {
+    auto dump1 = [&](Search& S, int NC, int EC) {
       Dump d;
-      CK(cudaDeviceSynchronize());
-      CK(cudaMemcpy(&d.n, S.T.nnodes, 4, cudaMemcpyDeviceToHost));
-      d.v.resize(NC); d.M.resize(NC); d.npass.resize(NC);
-      CK(cudaMemcpy(d.v.data(), S.T.v, NC * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(d.M.data(), S.T.Mm, NC * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(d.npass.data(), S.T.npass, NC * 4, cudaMemcpyDeviceToHost));
-      std::vector<int> &parent = d.parent, edge0(NC), echild(EC);
-      std::vector<int16_t> &nedge = d.nedge, eact(EC);
-      parent.resize(NC); nedge.resize(NC); d.S1.resize(NC); d.touched.resize(NC); d.term.resize(NC);
-      CK(cudaMemcpy(d.S1.data(), S.T.S1, NC * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(d.touched.data(), S.T.touched, NC * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(d.term.data(), S.T.term, NC, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(parent.data(), S.T.parent, NC * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(edge0.data(), S.T.edge0, NC * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(nedge.data(), S.T.nedge, NC * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(eact.data(), S.T.eact, (size_t)EC * 2, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(echild.data(), S.T.echild, (size_t)EC * 4, cudaMemcpyDeviceToHost));
+      d.n = read(st, S.T.nnodes);
+      d.v = download(st, S.T.v, NC);
+      d.M = download(st, S.T.Mm, NC);
+      d.npass = download(st, S.T.npass, NC);
+      d.S1 = download(st, S.T.S1, NC);
+      d.touched = download(st, S.T.touched, NC);
+      d.term = download(st, S.T.term, NC);
+      d.parent = download(st, S.T.parent, NC);
+      const std::vector<int> edge0 = download(st, S.T.edge0, NC);
+      d.nedge = download(st, S.T.nedge, NC);
+      const std::vector<int>& parent = d.parent;
+      const std::vector<int16_t>& nedge = d.nedge;
+      const std::vector<int16_t> eact = download(st, S.T.eact, EC);
+      const std::vector<int> echild = download(st, S.T.echild, EC);
       std::vector<int> act(d.n, -1), par(d.n);
       for (int x = 0; x < d.n; x++) {
         par[x] = parent[x];
@@ -482,9 +478,9 @@ int main() {
         Search S;
         S.fake = true;
         const int NC = 1 + sims + 2 * F, EC = NC * 218;
-        S.init(nullptr, 1, C, NC, EC, 777 + gsel);
+        S.init(st, nullptr, 1, C, NC, EC, 777 + gsel);
         if (mode == 2) S.enable_cache(12);  // small: entries are replaced while others read them
-        CK(cudaMemcpy(S.T.games, &gm, sizeof(GameHist), cudaMemcpyHostToDevice));
+        upload(st, &gm, 1, S.T.games);
         S.begin();
         Flow flow;
         flow.init(S, F, sync ? F : 8, sync);
@@ -551,25 +547,22 @@ int main() {
     Search S;
     S.fake = true;
     const int iters = 3000, NC = 1 + C.N * (iters + 2), EC = NC * 64;
-    S.init(nullptr, 1, C, NC, EC, 99 + gsel);
+    S.init(st, nullptr, 1, C, NC, EC, 99 + gsel);
     S.T.fake_sharp = 6.f;  // peaked priors: deep lines, as in engine trees
     GameHist gm = games[gsel];
-    CK(cudaMemcpy(S.T.games, &gm, sizeof(GameHist), cudaMemcpyHostToDevice));
+    upload(st, &gm, 1, S.T.games);
     S.begin();
-    int* dc = dalloc<int>(6);
-    CK(cudaMemset(dc, 0, 24));
-    CK(cudaDeviceSynchronize());
+    DeviceMemory mem(st);
+    int* dc = mem.alloc<int>(6, 0);
     for (int it = 0; it < iters; it++) {
       S.iterate();
-      CK(cudaDeviceSynchronize());
-      check_obs_k<<<1, 32>>>(S.T, dc + 3, dc + 4, dc + 5);
-      CK(cudaDeviceSynchronize());
+      cuda::launch(st, blocks<32>(1), check_obs_k, S.T, dc + 3, dc + 4, dc + 5);
     }
-    check_history_k<<<dim3(cdiv(NC, 128), 1), 128>>>(S.T, dc, dc + 1, dc + 2);
+    cuda::launch(st, cuda::make_config(cuda::block_dims<128>(), cuda::grid_dims(dim3(cdiv(NC, 128), 1))),
+                 check_history_k, S.T, dc, dc + 1, dc + 2);
     int hc[6];
-    CK(cudaMemcpy(hc, dc, 24, cudaMemcpyDeviceToHost));
-    std::vector<int16_t> depth(NC);
-    CK(cudaMemcpy(depth.data(), S.T.depth, NC * 2, cudaMemcpyDeviceToHost));
+    download(st, dc, 6, hc);
+    const std::vector<int16_t> depth = download(st, S.T.depth, NC);
     const int maxd = *std::max_element(depth.begin(), depth.begin() + hc[1]);
     const bool ok = hc[0] == 0 && hc[3] == 0 && hc[4] > iters;
     all_ok &= ok;

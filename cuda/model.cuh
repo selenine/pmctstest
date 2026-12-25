@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -123,12 +124,12 @@ struct Derived {
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  for (int o = 16; o; o >>= 1) v += cuda::device::warp_shuffle_xor(v, o).data;
   return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-  for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  for (int o = 16; o; o >>= 1) v = fmaxf(v, cuda::device::warp_shuffle_xor(v, o).data);
   return v;
 }
 __device__ __forceinline__ float sigmoidf(float x) { return 1.f / (1.f + __expf(-x)); }
@@ -144,25 +145,25 @@ __device__ __forceinline__ float gelu_tanh_grad(float x) {
 }
 
 __global__ void cast_bf16_k(const float* src, bf16* dst, long n, long n_src) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i < n) dst[i] = __float2bfloat16(i < n_src ? src[i] : 0.f);
 }
 
 // src [K, N] fp32 -> dst [N, K] fp32
 __global__ void transpose_f32_k(const float* __restrict__ src, float* __restrict__ dst, int K, int N) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i < (long)K * N) dst[i] = src[(i % K) * N + i / K];
 }
 
 __global__ void build_wpos_k(const float* od, const float* pg, const float* dg, float* w) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;  // D * NPOS
+  const int i = cuda::gpu_thread.rank_as<int>(cuda::grid);  // D * NPOS
   if (i >= D * NPOS) return;
   const int r = i / NPOS, c = i % NPOS;
   w[i] = c < RK ? od[r * RK + c] : c < RK + H ? pg[r * H + c - RK] : dg[r * 2 * H + c - RK - H];
 }
 
 __global__ void split_wpos_grad_k(const float* gw, float* god, float* gpg, float* gdg) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int i = cuda::gpu_thread.rank_as<int>(cuda::grid);
   if (i >= D * NPOS) return;
   const int r = i / NPOS, c = i % NPOS;
   if (c < RK) god[r * RK + c] = gw[i];
@@ -172,13 +173,13 @@ __global__ void split_wpos_grad_k(const float* gw, float* god, float* gpg, float
 
 // dense observation [B*66, NFP] bf16 from compact observations (rows 64/65 and planes >= 119 zero)
 __global__ void encode_obs_k(const chess::ObsC* obs, int B, bf16* out) {
-  const int b = blockIdx.x;
+  const int b = cuda::block.rank_as<int>(cuda::grid);
   if (b >= B) return;
   __shared__ chess::ObsC o;
-  for (int i = threadIdx.x; i < (int)sizeof(chess::ObsC) / 4; i += blockDim.x)
+  for (int i = block_thread(); i < (int)sizeof(chess::ObsC) / 4; i += cuda::gpu_thread.count_as<int>(cuda::block))
     ((uint32_t*)&o)[i] = ((const uint32_t*)(obs + b))[i];
   __syncthreads();
-  for (int i = threadIdx.x; i < T * NFP; i += blockDim.x) {
+  for (int i = block_thread(); i < T * NFP; i += cuda::gpu_thread.count_as<int>(cuda::block)) {
     const int t = i / NFP, f = i % NFP;
     float v = 0.f;
     if (t < NSQ && f < NF) v = chess::obs_value(o, t >> 3, t & 7, f);
@@ -188,7 +189,7 @@ __global__ void encode_obs_k(const chess::ObsC* obs, int B, bf16* out) {
 
 // dense observation from float PGX observations [B, 8, 8, 119] (tests)
 __global__ void encode_obs_float_k(const float* obs, int B, bf16* out) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i >= (long)B * T * NFP) return;
   const int f = (int)(i % NFP), t = (int)(i / NFP % T);
   const long b = i / ((long)T * NFP);
@@ -196,7 +197,7 @@ __global__ void encode_obs_float_k(const float* obs, int B, bf16* out) {
 }
 
 __global__ void set_special_k(float* x, const float* special, int B) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int i = cuda::gpu_thread.rank_as<int>(cuda::grid);
   if (i >= B * 2 * D) return;
   const int b = i / (2 * D), j = i % (2 * D);
   x[((long)b * T + NSQ) * D + j] = special[j];
@@ -208,7 +209,7 @@ __global__ void set_special_k(float* x, const float* special, int B) {
 __global__ void ln_fwd_k(const float* x, const bf16* __restrict__ y, float* xo, int R, const float* __restrict__ g,
                          const float* __restrict__ bta, float s, bf16* hb, float* hf, float* mean_o, float* rstd_o,
                          float* rn_o) {
-  const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  const int row = cuda::warp.rank_as<int>(cuda::grid), lane = block_thread() & 31;
   if (row >= R) return;
   float4 v[DK];
 #pragma unroll
@@ -264,7 +265,7 @@ __global__ void ln_fwd_k(const float* x, const bf16* __restrict__ y, float* xo, 
 
 // x = embed output (bf16) for square rows, special tokens for VAL/POL rows
 __global__ void embed_init_k(const bf16* __restrict__ y, const float* __restrict__ special, float* x, int B) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i >= (long)B * T * D) return;
   const int t = (int)(i / D % T), c = (int)(i % D);
   x[i] = t < NSQ ? __bfloat162float(y[i]) : special[(t - NSQ) * D + c];
@@ -272,7 +273,7 @@ __global__ void embed_init_k(const bf16* __restrict__ y, const float* __restrict
 
 // final residual add, VAL/POL rows only (all the heads read)
 __global__ void final_add_k(const float* x, const bf16* __restrict__ y, float* xo, int B) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int i = cuda::gpu_thread.rank_as<int>(cuda::grid);
   if (i >= B * 2 * D) return;
   const long r = (long)(i / (2 * D)) * T * D + NSQ * D + i % (2 * D);
   xo[r] = x[r] + __bfloat162float(y[r]);
@@ -283,10 +284,10 @@ __global__ void final_add_k(const float* x, const bf16* __restrict__ y, float* x
 __global__ void ln_bwd_k(const float* __restrict__ dh, const float* __restrict__ x, const float* __restrict__ mean,
                          const float* __restrict__ rstd, const float* __restrict__ g, const float* __restrict__ bta,
                          float s, const float* __restrict__ cvec, int R, float* dx, float* dg, float* db) {
-  const int lane = threadIdx.x & 31;
-  const int warps = gridDim.x * (blockDim.x >> 5);
+  const int lane = block_thread() & 31;
+  const int warps = cuda::warp.count_as<int>(cuda::grid);
   float acc_g[4 * DK] = {0}, acc_b[4 * DK] = {0};
-  for (int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); row < R; row += warps) {
+  for (int row = cuda::warp.rank_as<int>(cuda::grid); row < R; row += warps) {
     const float mu = mean[row], rs = rstd[row], cc = cvec ? cvec[row] : 0.f;
     float xh[4 * DK], dy[4 * DK], dxh[4 * DK];
     float s1 = 0.f, s2 = 0.f;
@@ -329,28 +330,29 @@ __global__ void ln_bwd_k(const float* __restrict__ dh, const float* __restrict__
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       const int c = k * 128 + lane * 4 + j;
-      atomicAdd(dg + c, acc_g[k * 4 + j]);
-      atomicAdd(db + c, acc_b[k * 4 + j]);
+      fetch_add(dg[c], acc_g[k * 4 + j]);
+      fetch_add(db[c], acc_b[k * 4 + j]);
     }
 }
 
 // column sums of a row-major [R, N] matrix into out[N] (+=). skip_special: ignore token rows 64/65.
 template <class TT>
 __global__ void colsum_k(const TT* __restrict__ y, int R, int N, int ld, bool skip_special, float* out) {
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const auto b = cuda::block.index(cuda::grid);
+  const int c = b.x * cuda::gpu_thread.count_as<int>(cuda::block) + block_thread();
   if (c >= N) return;
-  const int rows_per = (R + gridDim.y - 1) / gridDim.y;
-  const int r0 = blockIdx.y * rows_per, r1 = min(R, r0 + rows_per);
+  const int rows_per = cdiv(R, cuda::block.dims(cuda::grid).y);
+  const int r0 = b.y * rows_per, r1 = min(R, r0 + rows_per);
   float acc = 0.f;
   for (int r = r0; r < r1; r++) {
     if (skip_special && (r % T) >= NSQ) continue;
     acc += (float)y[(long)r * ld + c];
   }
-  atomicAdd(out + c, acc);
+  fetch_add(out[c], acc);
 }
 
 __global__ void to_bf16_k(const float* x, bf16* y, long n) {
-  const long i = (blockIdx.x * (long)blockDim.x + threadIdx.x) * 4;
+  const long i = (cuda::gpu_thread.rank_as<long>(cuda::grid)) * 4;
   if (i >= n) return;
   const float4 v = *(const float4*)(x + i);
   __nv_bfloat162* o = (__nv_bfloat162*)(y + i);
@@ -359,12 +361,12 @@ __global__ void to_bf16_k(const float* x, bf16* y, long n) {
 }
 
 __global__ void gelu_k(const bf16* u, bf16* a, long n) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i < n) a[i] = __float2bfloat16(gelu_tanh(__bfloat162float(u[i])));
 }
 
 __global__ void gelu_bwd_k(const bf16* u, bf16* da, long n) {  // da <- da * gelu'(u)
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i < n) da[i] = __float2bfloat16(__bfloat162float(da[i]) * gelu_tanh_grad(__bfloat162float(u[i])));
 }
 
@@ -378,7 +380,7 @@ struct PosParams {
 // Writes phi [B, 64, H*NP] and lam [B, 64, 2H] (lam index h*2 + axis, axis 0 along file/row).
 __global__ void __launch_bounds__(PT) pos_fwd_k(const float* __restrict__ P, const float* __restrict__ rn, PosParams pp,
                                                  float* __restrict__ phi, float* __restrict__ lam) {
-  const int b = blockIdx.x, c = threadIdx.x, hh = c / NP, p = c % NP;
+  const int b = cuda::block.rank_as<int>(cuda::grid), c = block_thread(), hh = c / NP, p = c % NP;
   __shared__ float z1[NSQ][RK];
   __shared__ float z2[NSQ][H * NP];
   __shared__ float gate[NSQ][H];
@@ -457,7 +459,7 @@ struct PosGrads {
 __global__ void __launch_bounds__(PT) pos_bwd_k(const float* __restrict__ P, const float* __restrict__ rn, PosParams pp,
                                                  const float* __restrict__ dphi, const float* __restrict__ dlam,
                                                  float* __restrict__ dP, float* __restrict__ cvec, PosGrads gr) {
-  const int b = blockIdx.x, c = threadIdx.x, hh = c / NP, p = c % NP;
+  const int b = cuda::block.rank_as<int>(cuda::grid), c = block_thread(), hh = c / NP, p = c % NP;
   extern __shared__ float psm[];
   float(*z1)[RK] = (float(*)[RK])psm;
   float(*z2)[H * NP] = (float(*)[H * NP])(psm + NSQ * RK);  // forward z2, later reused for dz2
@@ -550,7 +552,7 @@ __global__ void __launch_bounds__(PT) pos_bwd_k(const float* __restrict__ P, con
     float dgt = dom[t] * sl;
     dzc[t] = dom[t] * gt * sg * (1.f + zc[t] * (1.f - sg));
 #pragma unroll
-    for (int o = 8; o; o >>= 1) dgt += __shfl_xor_sync(0xffffffffu, dgt, o, 16);
+    for (int o = 8; o; o >>= 1) dgt += cuda::device::warp_shuffle_xor<16>(dgt, o).data;
     if (p == 0) dgate[t][hh] = dgt;
   }
   // conv backward: dK and dz2 (dz2 overwrites z2 after everyone has used it: column c only)
@@ -591,12 +593,12 @@ __global__ void __launch_bounds__(PT) pos_bwd_k(const float* __restrict__ P, con
     for (int r = 0; r < RK; r++) dwu[r] += z1[t][r] * dz2[t];
     z2[t][c] = dz2[t];
   }
-  atomicAdd(gr.bu + c, dbu);
+  fetch_add(gr.bu[c], dbu);
 #pragma unroll
-  for (int r = 0; r < RK; r++) atomicAdd(gr.wu + r * H * NP + c, dwu[r]);
+  for (int r = 0; r < RK; r++) fetch_add(gr.wu[r * H * NP + c], dwu[r]);
 #pragma unroll
-  for (int i = 0; i < 9; i++) atomicAdd(gr.conv + i * H * NP + c, dk[i]);
-  atomicAdd(gr.lt + c, dlt);
+  for (int i = 0; i < 9; i++) fetch_add(gr.conv[i * H * NP + c], dk[i]);
+  fetch_add(gr.lt[c], dlt);
   __syncthreads();
   // dz1[t, r] = sum_c dz2[t, c] * Wu[r, c]
   for (int i = c; i < NSQ * RK; i += PT) {
@@ -629,11 +631,11 @@ __global__ void __launch_bounds__(PT) pos_bwd_k(const float* __restrict__ P, con
   if (c < H) {
     float a = 0.f;
     for (int t = 0; t < NSQ; t++) a += dPx[t][RK + c];
-    atomicAdd(gr.bg + c, a);
+    fetch_add(gr.bg[c], a);
   } else if (c >= 32 && c < 32 + 2 * H) {
     float a = 0.f;
     for (int t = 0; t < NSQ; t++) a += dPx[t][RK + H + c - 32];
-    atomicAdd(gr.bd + c - 32, a);
+    fetch_add(gr.bd[c - 32], a);
   }
   // outputs: dP_raw = dPx * rn; cvec = (sum_k dPx_k * P_raw_k) * rn^3
   for (int i = c; i < T * NPOS; i += PT) {
@@ -718,8 +720,8 @@ __global__ void __launch_bounds__(32 * AR_WARPS) attn_fwd_reg_k(const bf16* __re
                                                                 const float* __restrict__ lam, bf16* __restrict__ o,
                                                                 float* __restrict__ lse, int BH) {
   extern __shared__ __align__(16) char ar_smem[];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
-  const int pair = blockIdx.x * AR_WARPS + warp;
+  const int warp = block_thread() >> 5, lane = block_thread() & 31, g = lane >> 2, c = lane & 3;
+  const int pair = cuda::block.rank_as<int>(cuda::grid) * AR_WARPS + warp;
   if (pair >= BH) return;  // only __syncwarp below
   const int b = pair / H, hh = pair % H;
   bf16* Vt = (bf16*)(ar_smem + warp * AR_WARP_SMEM);  // [DH][AR_VLD] (dim, key)
@@ -784,10 +786,10 @@ __global__ void __launch_bounds__(32 * AR_WARPS) attn_fwd_reg_k(const bf16* __re
         sacc[j][e] = a;
         if (e < 2) m0 = fmaxf(m0, a); else m1 = fmaxf(m1, a);
       }
-    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
-    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 2));
-    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
-    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 2));
+    m0 = fmaxf(m0, cuda::device::warp_shuffle_xor(m0, 1).data);
+    m0 = fmaxf(m0, cuda::device::warp_shuffle_xor(m0, 2).data);
+    m1 = fmaxf(m1, cuda::device::warp_shuffle_xor(m1, 1).data);
+    m1 = fmaxf(m1, cuda::device::warp_shuffle_xor(m1, 2).data);
     float s0 = 0.f, s1 = 0.f;
 #pragma unroll
     for (int j = 0; j < 10; j++)
@@ -797,10 +799,10 @@ __global__ void __launch_bounds__(32 * AR_WARPS) attn_fwd_reg_k(const bf16* __re
         sacc[j][e] = x;
         if (e < 2) s0 += x; else s1 += x;
       }
-    s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
-    s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
-    s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
-    s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+    s0 += cuda::device::warp_shuffle_xor(s0, 1).data;
+    s0 += cuda::device::warp_shuffle_xor(s0, 2).data;
+    s1 += cuda::device::warp_shuffle_xor(s1, 1).data;
+    s1 += cuda::device::warp_shuffle_xor(s1, 2).data;
     const float i0 = 1.f / s0, i1 = 1.f / s1;
     // O = P V: P accumulators of key tiles 2s, 2s+1 form the A fragment of k-step s
     float oacc[4][4];
@@ -841,8 +843,8 @@ __global__ void __launch_bounds__(LP_THREADS) ln_pos_fwd_k(const float* x, const
                                                            float s, const float* __restrict__ wpos, bf16* hb,
                                                            float* mean_o, float* rstd_o, float* rn_o, float* P) {
   __shared__ float hs[LP_ROWS][LP_HLD];  // h[c] at (c / 32) * 33 + c % 32 (conflict-free parts)
-  const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int row0 = blockIdx.x * LP_ROWS;
+  const int wid = block_thread() >> 5, lane = block_thread() & 31;
+  const int row0 = cuda::block.rank_as<int>(cuda::grid) * LP_ROWS;
   for (int rr = wid; rr < LP_ROWS; rr += LP_THREADS / 32) {
     const int row = row0 + rr;
     if (row >= R) break;
@@ -904,7 +906,7 @@ __global__ void __launch_bounds__(LP_THREADS) ln_pos_fwd_k(const float* x, const
 #pragma unroll
     for (int i = 0; i < 32; i++) a += hrow[i] * wr[i];
 #pragma unroll
-    for (int o = 1; o < DP; o <<= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    for (int o = 1; o < DP; o <<= 1) a += cuda::device::warp_shuffle_xor(a, o).data;
     if (part == 0 && kv) P[(long)(row0 + rr) * NPOS + k] = a;
   }
 }
@@ -919,8 +921,8 @@ __global__ void __launch_bounds__(128) attn_bwd_k(const bf16* __restrict__ qkv, 
                                                   bf16* __restrict__ dqkv, float* __restrict__ dphi,
                                                   float* __restrict__ dlam) {
   extern __shared__ float sm[];
-  const int b = blockIdx.x / H, hh = blockIdx.x % H;
-  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+  const int b = cuda::block.rank_as<int>(cuda::grid) / H, hh = cuda::block.rank_as<int>(cuda::grid) % H;
+  const int tid = block_thread(), w = tid >> 5, lane = tid & 31;
   constexpr int S = DH + 1, SP = T + 1;
   float* q = sm;                 // rotated
   float* k = q + T * S;          // rotated
@@ -1085,8 +1087,8 @@ __global__ void __launch_bounds__(32 * AB_WARPS) attn_bwd_tc_k(const bf16* __res
                                                                float* __restrict__ dphi, float* __restrict__ dlam,
                                                                int BH) {
   __shared__ float wsm[AB_WARPS][4][80];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
-  const int pair = blockIdx.x * AB_WARPS + warp;
+  const int warp = block_thread() >> 5, lane = block_thread() & 31, g = lane >> 2, c = lane & 3;
+  const int pair = cuda::block.rank_as<int>(cuda::grid) * AB_WARPS + warp;
   if (pair >= BH) return;  // warp-level sync only below
   const int b = pair / H, hh = pair % H;
   float* lxs = wsm[warp][0];
@@ -1200,10 +1202,10 @@ __global__ void __launch_bounds__(32 * AB_WARPS) attn_bwd_tc_k(const bf16* __res
           sa[j][e] = pr;
           if (e < 2) del0 += pr * dp[j][e]; else del1 += pr * dp[j][e];
         }
-      del0 += __shfl_xor_sync(0xffffffffu, del0, 1);
-      del0 += __shfl_xor_sync(0xffffffffu, del0, 2);
-      del1 += __shfl_xor_sync(0xffffffffu, del1, 1);
-      del1 += __shfl_xor_sync(0xffffffffu, del1, 2);
+      del0 += cuda::device::warp_shuffle_xor(del0, 1).data;
+      del0 += cuda::device::warp_shuffle_xor(del0, 2).data;
+      del1 += cuda::device::warp_shuffle_xor(del1, 1).data;
+      del1 += cuda::device::warp_shuffle_xor(del1, 2).data;
       if (c == 0) { dels[r0] = del0; dels[r1] = del1; }
       // dS (fp32, into sa) and the row term of dlam: sum_key -dS[t,key] sgn+(lam_t - lam_key)
       float gx0 = 0.f, gy0 = 0.f, gx1 = 0.f, gy1 = 0.f;
@@ -1222,10 +1224,10 @@ __global__ void __launch_bounds__(32 * AB_WARPS) attn_bwd_tc_k(const bf16* __res
         }
 #pragma unroll
       for (int o = 1; o <= 2; o <<= 1) {
-        gx0 += __shfl_xor_sync(0xffffffffu, gx0, o);
-        gy0 += __shfl_xor_sync(0xffffffffu, gy0, o);
-        gx1 += __shfl_xor_sync(0xffffffffu, gx1, o);
-        gy1 += __shfl_xor_sync(0xffffffffu, gy1, o);
+        gx0 += cuda::device::warp_shuffle_xor(gx0, o).data;
+        gy0 += cuda::device::warp_shuffle_xor(gy0, o).data;
+        gx1 += cuda::device::warp_shuffle_xor(gx1, o).data;
+        gy1 += cuda::device::warp_shuffle_xor(gy1, o).data;
       }
       if (c == 0) {
         if (r0 < NSQ) *(float2*)(dlb + (long)r0 * 2 * H) = make_float2(gx0, gy0);
@@ -1309,10 +1311,10 @@ __global__ void __launch_bounds__(32 * AB_WARPS) attn_bwd_tc_k(const bf16* __res
         }
 #pragma unroll
       for (int o = 1; o <= 2; o <<= 1) {
-        gx0 += __shfl_xor_sync(0xffffffffu, gx0, o);
-        gy0 += __shfl_xor_sync(0xffffffffu, gy0, o);
-        gx1 += __shfl_xor_sync(0xffffffffu, gx1, o);
-        gy1 += __shfl_xor_sync(0xffffffffu, gy1, o);
+        gx0 += cuda::device::warp_shuffle_xor(gx0, o).data;
+        gy0 += cuda::device::warp_shuffle_xor(gy0, o).data;
+        gx1 += cuda::device::warp_shuffle_xor(gx1, o).data;
+        gy1 += cuda::device::warp_shuffle_xor(gy1, o).data;
       }
       if (c == 0) {
         if (k0 < NSQ) {
@@ -1372,40 +1374,40 @@ constexpr int POL_K = 64;
 __global__ void loss_k(const float* __restrict__ pol, const float* __restrict__ wdl, const uint32_t* __restrict__ legal,
                        const int16_t* __restrict__ pidx, const __half* __restrict__ pval, const int8_t* __restrict__ zl,
                        int B, float* dpol, float* dwdl, float* stats) {
-  const int b = blockIdx.x, tid = threadIdx.x;
+  const int b = cuda::block.rank_as<int>(cuda::grid), tid = block_thread();
   const float* lg = pol + (long)b * NA;
   const uint32_t* lm = legal + (long)b * (NA / 32 + 1);
   __shared__ float red[32];
   __shared__ float sh_m, sh_s;
   float m = -INFINITY;
-  for (int a = tid; a < NA; a += blockDim.x)
+  for (int a = tid; a < NA; a += cuda::gpu_thread.count_as<int>(cuda::block))
     if (lm[a >> 5] >> (a & 31) & 1) m = fmaxf(m, lg[a]);
   m = warp_max(m);
   if ((tid & 31) == 0) red[tid >> 5] = m;
   __syncthreads();
   if (tid < 32) {
-    float x = tid < (int)(blockDim.x >> 5) ? red[tid] : -INFINITY;
+    float x = tid < cuda::warp.count_as<int>(cuda::block) ? red[tid] : -INFINITY;
     x = warp_max(x);
     if (tid == 0) sh_m = x;
   }
   __syncthreads();
   m = sh_m;
   float s = 0.f;
-  for (int a = tid; a < NA; a += blockDim.x)
+  for (int a = tid; a < NA; a += cuda::gpu_thread.count_as<int>(cuda::block))
     if (lm[a >> 5] >> (a & 31) & 1) s += __expf(lg[a] - m);
   s = warp_sum(s);
   __syncthreads();
   if ((tid & 31) == 0) red[tid >> 5] = s;
   __syncthreads();
   if (tid < 32) {
-    float x = tid < (int)(blockDim.x >> 5) ? red[tid] : 0.f;
+    float x = tid < cuda::warp.count_as<int>(cuda::block) ? red[tid] : 0.f;
     x = warp_sum(x);
     if (tid == 0) sh_s = x;
   }
   __syncthreads();
   const float lse = m + __logf(sh_s);
   const float invB = 1.f / B;
-  for (int a = tid; a < NA; a += blockDim.x)
+  for (int a = tid; a < NA; a += cuda::gpu_thread.count_as<int>(cuda::block))
     dpol[(long)b * NA + a] = (lm[a >> 5] >> (a & 31) & 1) ? __expf(lg[a] - lse) * invB : 0.f;
   __syncthreads();
   if (tid < 32) {
@@ -1433,9 +1435,9 @@ __global__ void loss_k(const float* __restrict__ pol, const float* __restrict__ 
       dwdl[b * 3 + 0] = (e0 / es - (z == 0)) * invB;
       dwdl[b * 3 + 1] = (e1 / es - (z == 1)) * invB;
       dwdl[b * 3 + 2] = (e2 / es - (z == 2)) * invB;
-      atomicAdd(stats + 0, pl * invB);
-      atomicAdd(stats + 1, ent * invB);
-      atomicAdd(stats + 2, -__logf(fmaxf(pz, 1e-30f)) * invB);
+      fetch_add(stats[0], pl * invB);
+      fetch_add(stats[1], ent * invB);
+      fetch_add(stats[2], -__logf(fmaxf(pz, 1e-30f)) * invB);
     }
   }
 }
@@ -1444,15 +1446,16 @@ __global__ void loss_k(const float* __restrict__ pol, const float* __restrict__ 
 
 __global__ void sumsq_k(const float* g, long n, float* out) {
   float a = 0.f;
-  for (long i = blockIdx.x * (long)blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) a += g[i] * g[i];
+  for (long i = cuda::gpu_thread.rank_as<long>(cuda::grid); i < n; i += cuda::gpu_thread.count_as<long>(cuda::grid))
+    a += g[i] * g[i];
   a = warp_sum(a);
-  if ((threadIdx.x & 31) == 0) atomicAdd(out, a);
+  if ((block_thread() & 31) == 0) fetch_add(*out, a);
 }
 
 // optax: clip_by_global_norm -> adamw(b1, b2, eps=1e-8, weight_decay masked) with lr schedule
 __global__ void adamw_k(float* p, const float* g, float* m, float* v, const uint8_t* decay, long n,
                         const float* sumsq, float clip, float lr, float b1, float b2, float wd, float bc1, float bc2) {
-  const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
+  const long i = cuda::gpu_thread.rank_as<long>(cuda::grid);
   if (i >= n) return;
   const float norm = sqrtf(*sumsq);
   const float cs = norm < clip ? 1.f : clip / norm;
@@ -1466,6 +1469,8 @@ __global__ void adamw_k(float* p, const float* g, float* m, float* v, const uint
 }
 
 // ============================================================================ model object
+
+struct NetW;  // netk.cuh
 
 struct Model {
   Layout lay;
@@ -1482,41 +1487,37 @@ struct Model {
   float* scratch = nullptr;   // device scalars
   Gemm gemm;
   void (*on_refresh)(Model&) = nullptr;  // netk.cuh: repacks the inference kernel's weights
-  void* netk = nullptr;                  // its NetW (host)
-  cudaStream_t st = 0;
+  std::shared_ptr<NetW> netk;            // its weight pointers (host)
+  cuda::stream_ref st{cuda::invalid_stream};
+  DeviceMemory mem;
   long step = 0;
 
   const float* p(int i) const { return P + lay.t[i].off; }
   float* g(int i) { return G + lay.t[i].off; }
 
-  void init(cudaStream_t s, bool with_optimizer) {
+  void init(cuda::stream_ref s, bool with_optimizer) {
     st = s;
+    mem = DeviceMemory(st);
     gemm.init();
-    P = dalloc<float>(lay.total);
-    CK(cudaMemset(P, 0, lay.total * 4));
+    P = mem.alloc<float>(lay.total, 0);
     if (with_optimizer) {
-      G = dalloc<float>(lay.total);
-      M = dalloc<float>(lay.total);
-      V = dalloc<float>(lay.total);
-      CK(cudaMemset(M, 0, lay.total * 4));
-      CK(cudaMemset(V, 0, lay.total * 4));
+      G = mem.alloc<float>(lay.total);
+      M = mem.alloc<float>(lay.total, 0);
+      V = mem.alloc<float>(lay.total, 0);
       std::vector<uint8_t> dm(lay.total, 0);
       for (auto& t : lay.t)
         if (t.decay) std::fill(dm.begin() + t.off, dm.begin() + t.off + t.n, 1);
-      decay = dalloc<uint8_t>(lay.total);
-      CK(cudaMemcpy(decay, dm.data(), lay.total, cudaMemcpyHostToDevice));
+      decay = mem.alloc<uint8_t>(lay.total);
+      upload(st, dm, decay);
     }
     const size_t nb = (size_t)NFP * D + D + L * ((size_t)D * 3 * D + D * D + D * DM + DM * D + 3 * D + D + DM + D);
-    dvbuf = dalloc<bf16>(nb);
-    wposbuf = dalloc<float>((size_t)L * D * NPOS);
-    dv.polT = dalloc<float>((size_t)(NA + 3) * D);
+    dvbuf = mem.alloc<bf16>(nb);
+    wposbuf = mem.alloc<float>((size_t)L * D * NPOS);
+    dv.polT = mem.alloc<float>((size_t)(NA + 3) * D);
     dv.valT = dv.polT + (size_t)NA * D;
-    wposgrad = dalloc<float>((size_t)D * NPOS);
-    embgrad = dalloc<float>((size_t)NFP * D);
-    CK(cudaFuncSetAttribute(attn_bwd_k, cudaFuncAttributeMaxDynamicSharedMemorySize, ATTN_BWD_SMEM));
-    CK(cudaFuncSetAttribute(pos_bwd_k, cudaFuncAttributeMaxDynamicSharedMemorySize, POS_BWD_SMEM));
-    CK(cudaFuncSetAttribute(attn_fwd_reg_k, cudaFuncAttributeMaxDynamicSharedMemorySize, AR_WARPS * AR_WARP_SMEM));
-    scratch = dalloc<float>(64);
+    wposgrad = mem.alloc<float>((size_t)D * NPOS);
+    embgrad = mem.alloc<float>((size_t)NFP * D);
+    scratch = mem.alloc<float>(64);
     bf16* q = dvbuf;
     dv.embed = q; q += NFP * D;
     dv.embed_b = q; q += D;
@@ -1535,7 +1536,7 @@ struct Model {
 
   void refresh() {  // rebuild bf16 / concatenated weights from the fp32 masters
     auto cast = [&](int ti, bf16* dst, long n) {
-      cast_bf16_k<<<cdiv(n, 256), 256, 0, st>>>(p(ti), dst, n, (long)lay.t[ti].n);
+      cuda::launch(st, cuda::distribute<256>(n), cast_bf16_k, p(ti), dst, n, (long)lay.t[ti].n);
     };
     cast(lay.embed_k, dv.embed, (long)NFP * D);
     cast(lay.embed_b, dv.embed_b, D);
@@ -1549,12 +1550,11 @@ struct Model {
       cast(x.out_k, dv.out[l], (long)D * D);
       cast(x.up_k, dv.up[l], (long)D * DM);
       cast(x.down_k, dv.down[l], (long)DM * D);
-      build_wpos_k<<<cdiv(D * NPOS, 256), 256, 0, st>>>(p(x.od_k), p(x.pg_k), p(x.dg_k), dv.wpos[l]);
+      cuda::launch(st, cuda::distribute<256>(D * NPOS), build_wpos_k, p(x.od_k), p(x.pg_k), p(x.dg_k), dv.wpos[l]);
     }
-    transpose_f32_k<<<cdiv((long)NA * D, 256), 256, 0, st>>>(p(lay.pol_k), dv.polT, D, NA);
-    transpose_f32_k<<<cdiv(3 * D, 256), 256, 0, st>>>(p(lay.val_k), dv.valT, D, 3);
+    cuda::launch(st, cuda::distribute<256>((long)NA * D), transpose_f32_k, p(lay.pol_k), dv.polT, D, NA);
+    cuda::launch(st, cuda::distribute<256>(3 * D), transpose_f32_k, p(lay.val_k), dv.valT, D, 3);
     if (on_refresh) on_refresh(*this);
-    CK(cudaGetLastError());
   }
 
   PosParams pos_params(int l) const {
@@ -1664,14 +1664,14 @@ struct Work {
 // Residual adds are fused into the following LayerNorm: x_mid = x_in + attn(...) inside LN2, and
 // x_in(l+1) = x_mid(l) + mlp(...) inside LN1 of the next layer.
 inline void forward(Model& m, Work& w, int B) {
-  cudaStream_t s = m.st;
+  cuda::stream_ref s = m.st;
   Gemm& g = m.gemm;
   const int R = B * T;
   const bool tr = w.train;
   const Layout& lay = m.lay;
   // embedding (bf16 out, fused bias), then fp32 residual stream with the special tokens
   linear_fwd(g, s, R, NFP, D, w.obs, CUDA_R_16BF, NFP, m.dv.embed, CUDA_R_16BF, w.yb, CUDA_R_16BF, D, m.dv.embed_b);
-  embed_init_k<<<cdiv((long)R * D, 256), 256, 0, s>>>(w.yb, m.p(lay.special), w.xs, B);
+  cuda::launch(s, cuda::distribute<256>((long)R * D), embed_init_k, w.yb, m.p(lay.special), w.xs, B);
   const int ln_blocks = cdiv(R, 8);
   for (int l = 0; l < L; l++) {
     const LayerIdx& ix = lay.ly[l];
@@ -1690,18 +1690,18 @@ inline void forward(Model& m, Work& w, int B) {
     bf16* o = w.o + (size_t)li * R * D;
     bf16* u = w.u + (size_t)li * R * DM;
     // --- attention sub-block (LN1 also adds the previous MLP output)
-    ln_pos_fwd_k<<<cdiv(R, LP_ROWS), LP_THREADS, 0, s>>>(l ? xprev : xin, l ? w.yb : nullptr, xin, R, m.p(ix.ln1_s), m.p(ix.ln1_b), sc,
-                                           m.dv.wpos[l], h1, tr ? w.mean1 + (size_t)l * R : nullptr,
-                                           tr ? w.rstd1 + (size_t)l * R : nullptr, rn, Pp);
-    pos_fwd_k<<<B, PT, 0, s>>>(Pp, rn, m.pos_params(l), phi, lam);
+    cuda::launch(s, blocks<LP_THREADS>(cdiv(R, LP_ROWS)), ln_pos_fwd_k, l ? xprev : xin, l ? w.yb : nullptr, xin, R,
+                 m.p(ix.ln1_s), m.p(ix.ln1_b), sc, m.dv.wpos[l], h1, tr ? w.mean1 + (size_t)l * R : nullptr,
+                 tr ? w.rstd1 + (size_t)l * R : nullptr, rn, Pp);
+    cuda::launch(s, blocks<PT>(B), pos_fwd_k, Pp, rn, m.pos_params(l), phi, lam);
     linear_fwd(g, s, R, D, 3 * D, h1, CUDA_R_16BF, D, m.dv.qkv[l], CUDA_R_16BF, qkv, CUDA_R_16BF, 3 * D, m.dv.qkv_b[l]);
-    attn_fwd_reg_k<<<cdiv(B * H, AR_WARPS), 32 * AR_WARPS, AR_WARPS * AR_WARP_SMEM, s>>>(
-        qkv, phi, lam, o, tr ? w.lse + (size_t)l * B * H * T : nullptr, B * H);
+    cuda::launch(s,
+                 blocks<32 * AR_WARPS>(cdiv(B * H, AR_WARPS), shared_bytes<AR_WARPS * AR_WARP_SMEM>()),
+                 attn_fwd_reg_k, qkv, phi, lam, o, tr ? w.lse + (size_t)l * B * H * T : nullptr, B * H);
     linear_fwd(g, s, R, D, D, o, CUDA_R_16BF, D, m.dv.out[l], CUDA_R_16BF, w.yb, CUDA_R_16BF, D, m.dv.out_b[l]);
     // --- MLP sub-block (LN2 adds the attention output)
-    ln_fwd_k<<<ln_blocks, 256, 0, s>>>(xin, w.yb, xmid, R, m.p(ix.ln2_s), m.p(ix.ln2_b), sc, h2, nullptr,
-                                       tr ? w.mean2 + (size_t)l * R : nullptr, tr ? w.rstd2 + (size_t)l * R : nullptr,
-                                       nullptr);
+    cuda::launch(s, blocks<256>(ln_blocks), ln_fwd_k, xin, w.yb, xmid, R, m.p(ix.ln2_s), m.p(ix.ln2_b), sc, h2,
+                 nullptr, tr ? w.mean2 + (size_t)l * R : nullptr, tr ? w.rstd2 + (size_t)l * R : nullptr, nullptr);
     if (tr)
       linear_fwd(g, s, R, D, DM, h2, CUDA_R_16BF, D, m.dv.up[l], CUDA_R_16BF, w.a, CUDA_R_16BF, DM, m.dv.up_b[l], 0.f,
                  Epi::GELU_AUX_BIAS, u);
@@ -1713,32 +1713,29 @@ inline void forward(Model& m, Work& w, int B) {
   // last residual add (only the VAL/POL rows feed the heads)
   float* xlast = tr ? w.xs + (size_t)(2 * L - 1) * R * D : w.xs;
   float* xf = tr ? w.xs + (size_t)(2 * L) * R * D : w.xs;
-  final_add_k<<<cdiv(B * 2 * D, 256), 256, 0, s>>>(xlast, w.yb, xf, B);
+  cuda::launch(s, cuda::distribute<256>(B * 2 * D), final_add_k, xlast, w.yb, xf, B);
   // heads (fp32): VAL token row 64, POL token row 65 of each position (row stride T*D)
   linear_fwd(g, s, B, D, 3, xf + (size_t)64 * D, CUDA_R_32F, T * D, m.p(lay.val_k), CUDA_R_32F, w.wdl, CUDA_R_32F, 3,
              m.p(lay.val_b));
   linear_fwd(g, s, B, D, NA, xf + (size_t)65 * D, CUDA_R_32F, T * D, m.p(lay.pol_k), CUDA_R_32F, w.pol, CUDA_R_32F, NA,
              m.p(lay.pol_b));
-  CK(cudaGetLastError());
 }
 
-inline void colsum(cudaStream_t s, const float* y, int R, int N, int ld, bool skip, float* out) {
-  dim3 grid(cdiv(N, 128), std::min(256, cdiv(R, 64)));
-  colsum_k<float><<<grid, 128, 0, s>>>(y, R, N, ld, skip, out);
-}
-inline void colsum(cudaStream_t s, const bf16* y, int R, int N, int ld, bool skip, float* out) {
-  dim3 grid(cdiv(N, 128), std::min(256, cdiv(R, 64)));
-  colsum_k<bf16><<<grid, 128, 0, s>>>(y, R, N, ld, skip, out);
+template <class TT>
+void colsum(cuda::stream_ref s, const TT* y, int R, int N, int ld, bool skip, float* out) {
+  const dim3 grid(cdiv(N, 128), std::min(256, cdiv(R, 64)));
+  cuda::launch(s, cuda::make_config(cuda::block_dims<128>(), cuda::grid_dims(grid)), colsum_k<TT>, y, R, N, ld, skip,
+               out);
 }
 
 // Backward pass (after forward in training mode and loss_k writing w.dpol / w.dwdl). Writes m.G.
 inline void backward(Model& m, Work& w, int B) {
-  cudaStream_t s = m.st;
+  cuda::stream_ref s = m.st;
   Gemm& g = m.gemm;
   const int R = B * T;
   const Layout& lay = m.lay;
-  CK(cudaMemsetAsync(m.G, 0, lay.total * 4, s));
-  CK(cudaMemsetAsync(w.dx, 0, (size_t)R * D * 4, s));
+  fill(s, m.G, lay.total, 0);
+  fill(s, w.dx, (size_t)R * D, 0);
   float* xf = w.xs + (size_t)(2 * L) * R * D;
   // heads
   linear_dw(g, s, B, D, 3, xf + (size_t)64 * D, CUDA_R_32F, T * D, w.dwdl, CUDA_R_32F, 3, m.g(lay.val_k));
@@ -1764,48 +1761,49 @@ inline void backward(Model& m, Work& w, int B) {
     bf16* o = w.o + (size_t)l * R * D;
     bf16* u = w.u + (size_t)l * R * DM;
     // --- MLP
-    to_bf16_k<<<cdiv(RD / 4, 256), 256, 0, s>>>(w.dx, w.dxb, RD);
+    cuda::launch(s, cuda::distribute<256>(RD / 4), to_bf16_k, w.dx, w.dxb, RD);
     colsum(s, w.dx, R, D, D, false, m.g(ix.down_b));
-    gelu_k<<<cdiv((long)R * DM, 256), 256, 0, s>>>(u, w.a, (long)R * DM);
+    cuda::launch(s, cuda::distribute<256>((long)R * DM), gelu_k, u, w.a, (long)R * DM);
     linear_dw(g, s, R, DM, D, w.a, CUDA_R_16BF, DM, w.dxb, CUDA_R_16BF, D, m.g(ix.down_k));
     linear_dx(g, s, R, DM, D, w.dxb, CUDA_R_16BF, D, m.dv.down[l], CUDA_R_16BF, w.da, CUDA_R_16BF, DM);
-    gelu_bwd_k<<<cdiv((long)R * DM, 256), 256, 0, s>>>(u, w.da, (long)R * DM);
+    cuda::launch(s, cuda::distribute<256>((long)R * DM), gelu_bwd_k, u, w.da, (long)R * DM);
     colsum(s, w.da, R, DM, DM, false, m.g(ix.up_b));
     linear_dw(g, s, R, D, DM, h2, CUDA_R_16BF, D, w.da, CUDA_R_16BF, DM, m.g(ix.up_k));
     linear_dx(g, s, R, D, DM, w.da, CUDA_R_16BF, DM, m.dv.up[l], CUDA_R_16BF, w.dh, CUDA_R_32F, D);
-    ln_bwd_k<<<ln_blocks, 256, 0, s>>>(w.dh, xmid, w.mean2 + (size_t)l * R, w.rstd2 + (size_t)l * R, m.p(ix.ln2_s),
-                                       m.p(ix.ln2_b), sc, nullptr, R, w.dx, m.g(ix.ln2_s), m.g(ix.ln2_b));
+    cuda::launch(s, blocks<256>(ln_blocks), ln_bwd_k, w.dh, xmid, w.mean2 + (size_t)l * R, w.rstd2 + (size_t)l * R,
+                 m.p(ix.ln2_s), m.p(ix.ln2_b), sc, nullptr, R, w.dx, m.g(ix.ln2_s), m.g(ix.ln2_b));
     // --- attention
-    to_bf16_k<<<cdiv(RD / 4, 256), 256, 0, s>>>(w.dx, w.dxb, RD);
+    cuda::launch(s, cuda::distribute<256>(RD / 4), to_bf16_k, w.dx, w.dxb, RD);
     colsum(s, w.dx, R, D, D, false, m.g(ix.out_b));
     linear_dw(g, s, R, D, D, o, CUDA_R_16BF, D, w.dxb, CUDA_R_16BF, D, m.g(ix.out_k));
     linear_dx(g, s, R, D, D, w.dxb, CUDA_R_16BF, D, m.dv.out[l], CUDA_R_16BF, w.dob, CUDA_R_16BF, D);
     static const bool simt = getenv("PMCTS_ATTN_BWD_SIMT") != nullptr;  // reference kernel, for checks
     if (simt)
-      attn_bwd_k<<<B * H, 128, ATTN_BWD_SMEM, s>>>(qkv, phi, lam, o, w.dob, w.lse + (size_t)l * B * H * T, w.dqkv,
-                                                   w.dphi, w.dlam);
+      cuda::launch(s, blocks<128>(B * H, shared_bytes<ATTN_BWD_SMEM>()),
+                   attn_bwd_k, qkv, phi, lam, o, w.dob, w.lse + (size_t)l * B * H * T, w.dqkv, w.dphi, w.dlam);
     else
-      attn_bwd_tc_k<<<cdiv(B * H, AB_WARPS), 32 * AB_WARPS, 0, s>>>(qkv, phi, lam, w.dob, w.lse + (size_t)l * B * H * T,
-                                                                    w.dqkv, w.dphi, w.dlam, B * H);
+      cuda::launch(s, blocks<32 * AB_WARPS>(cdiv(B * H, AB_WARPS)), attn_bwd_tc_k, qkv, phi, lam, w.dob,
+                   w.lse + (size_t)l * B * H * T, w.dqkv, w.dphi, w.dlam, B * H);
     colsum(s, w.dqkv, R, 3 * D, 3 * D, false, m.g(ix.qkv_b));
     linear_dw(g, s, R, D, 3 * D, h1, CUDA_R_16BF, D, w.dqkv, CUDA_R_16BF, 3 * D, m.g(ix.qkv_k));
     linear_dx(g, s, R, D, 3 * D, w.dqkv, CUDA_R_16BF, 3 * D, m.dv.qkv[l], CUDA_R_16BF, w.dh, CUDA_R_32F, D);
-    pos_bwd_k<<<B, PT, POS_BWD_SMEM, s>>>(Pp, rn, m.pos_params(l), w.dphi, w.dlam, w.dP, w.cvec, m.pos_grads(l));
-    ln_fwd_k<<<cdiv(R, 8), 256, 0, s>>>(xin, nullptr, nullptr, R, m.p(ix.ln1_s), m.p(ix.ln1_b), sc, nullptr, w.hf, nullptr,
-                                        nullptr, nullptr);
+    cuda::launch(s, blocks<PT>(B, shared_bytes<POS_BWD_SMEM>()), pos_bwd_k, Pp,
+                 rn, m.pos_params(l), w.dphi, w.dlam, w.dP, w.cvec, m.pos_grads(l));
+    cuda::launch(s, blocks<256>(cdiv(R, 8)), ln_fwd_k, xin, nullptr, nullptr, R, m.p(ix.ln1_s), m.p(ix.ln1_b), sc,
+                 nullptr, w.hf, nullptr, nullptr, nullptr);
     linear_dw(g, s, R, D, NPOS, w.hf, CUDA_R_32F, D, w.dP, CUDA_R_32F, NPOS, m.wposgrad);
-    split_wpos_grad_k<<<cdiv(D * NPOS, 256), 256, 0, s>>>(m.wposgrad, m.g(ix.od_k), m.g(ix.pg_k), m.g(ix.dg_k));
+    cuda::launch(s, cuda::distribute<256>(D * NPOS), split_wpos_grad_k, m.wposgrad, m.g(ix.od_k), m.g(ix.pg_k),
+                 m.g(ix.dg_k));
     linear_dx(g, s, R, D, NPOS, w.dP, CUDA_R_32F, NPOS, m.dv.wpos[l], CUDA_R_32F, w.dh, CUDA_R_32F, D, 1.f);
-    ln_bwd_k<<<ln_blocks, 256, 0, s>>>(w.dh, xin, w.mean1 + (size_t)l * R, w.rstd1 + (size_t)l * R, m.p(ix.ln1_s),
-                                       m.p(ix.ln1_b), sc, w.cvec, R, w.dx, m.g(ix.ln1_s), m.g(ix.ln1_b));
+    cuda::launch(s, blocks<256>(ln_blocks), ln_bwd_k, w.dh, xin, w.mean1 + (size_t)l * R, w.rstd1 + (size_t)l * R,
+                 m.p(ix.ln1_s), m.p(ix.ln1_b), sc, w.cvec, R, w.dx, m.g(ix.ln1_s), m.g(ix.ln1_b));
   }
   // embedding + special tokens
-  to_bf16_k<<<cdiv(RD / 4, 256), 256, 0, s>>>(w.dx, w.dxb, RD);
+  cuda::launch(s, cuda::distribute<256>(RD / 4), to_bf16_k, w.dx, w.dxb, RD);
   linear_dw(g, s, R, NFP, D, w.obs, CUDA_R_16BF, NFP, w.dxb, CUDA_R_16BF, D, m.embgrad);
-  CK(cudaMemcpyAsync(m.g(lay.embed_k), m.embgrad, (size_t)NF * D * 4, cudaMemcpyDeviceToDevice, s));
+  copy(s, m.embgrad, (size_t)NF * D, m.g(lay.embed_k));
   colsum(s, w.dx, R, D, D, true, m.g(lay.embed_b));
   colsum(s, w.dx + (size_t)NSQ * D, B, 2 * D, T * D, false, m.g(lay.special));
-  CK(cudaGetLastError());
 }
 
 // ============================================================================ init / checkpoints
@@ -1844,7 +1842,7 @@ inline void Model::init_params(uint64_t seed) {
     lecun(x.up_k);
     lecun(x.down_k);
   }
-  CK(cudaMemcpy(P, h.data(), lay.total * 4, cudaMemcpyHostToDevice));
+  upload(st, h, P);
   refresh();
 }
 
@@ -1873,7 +1871,7 @@ inline void Model::save(const char* path, long samples) const {
   const float* srcs[3] = {P, M, V};
   for (const float* src : srcs) {
     if (!src) break;
-    CK(cudaMemcpy(h.data(), src, lay.total * 4, cudaMemcpyDeviceToHost));
+    download(st, src, lay.total, h.data());
     fwrite(h.data(), 4, lay.total, f);
   }
   fclose(f);
@@ -1894,7 +1892,7 @@ inline bool Model::load(const char* path, bool optimizer_state) {
   for (int i = 0; i < 3; i++) {
     if (i > 0 && !hd.has_opt) break;
     if (fread(h.data(), 4, lay.total, f) != lay.total) { fclose(f); return false; }
-    if (dst[i]) CK(cudaMemcpy(dst[i], h.data(), lay.total * 4, cudaMemcpyHostToDevice));
+    if (dst[i]) upload(st, h, dst[i]);
   }
   if (optimizer_state) step = hd.step;
   loaded_samples = hd.samples;
@@ -1905,14 +1903,14 @@ inline bool Model::load(const char* path, bool optimizer_state) {
 
 // one AdamW step on m.G (call after backward)
 inline void adamw_step(Model& m, float lr_peak, int warmup, float wd, float clip, float b1 = 0.9f, float b2 = 0.95f) {
-  cudaStream_t s = m.st;
-  CK(cudaMemsetAsync(m.scratch, 0, 4, s));
-  sumsq_k<<<1024, 256, 0, s>>>(m.G, (long)m.lay.total, m.scratch);
+  cuda::stream_ref s = m.st;
+  fill(s, m.scratch, 1, 0);
+  cuda::launch(s, blocks<256>(1024), sumsq_k, m.G, (long)m.lay.total, m.scratch);
   const float lr = lr_peak * (warmup > 0 ? std::min(1.f, (float)m.step / warmup) : 1.f);  // optax: count before increment
   m.step++;
   const float bc1 = 1.f - powf(b1, (float)m.step), bc2 = 1.f - powf(b2, (float)m.step);
-  adamw_k<<<cdiv((long)m.lay.total, 256), 256, 0, s>>>(m.P, m.G, m.M, m.V, m.decay, (long)m.lay.total, m.scratch, clip,
-                                                       lr, b1, b2, wd, bc1, bc2);
+  cuda::launch(s, cuda::distribute<256>((long)m.lay.total), adamw_k, m.P, m.G, m.M, m.V, m.decay, (long)m.lay.total,
+               m.scratch, clip, lr, b1, b2, wd, bc1, bc2);
   m.refresh();
 }
 

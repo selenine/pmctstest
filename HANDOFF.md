@@ -6,7 +6,7 @@
 
 **Status:** the whole stack is direct CUDA (`cuda/`), training included, built for the RTX 5090. PMCTS is used for self-play and the engine. The JAX/PGX code in `train/` is the reference the CUDA parts are checked against (its `ModelConfig` defaults match the CUDA build); its checkpoints convert with `tools/export_jax.py`. Nothing is trained yet, and the SPRT waits on a checkpoint and open decision 3.
 
-## Quick start (RTX 5090; any sm_120 GPU with CUDA ≥ 12.8)
+## Quick start (RTX 5090; any sm_120 GPU with CUDA 13.4, the version tested)
 ```bash
 sudo apt install g++-14              # nvcc 13 host compiler
 make -C cuda -j                      # build/{test_chess,test_model,test_pmcts,train,uci}; model depth: make L=4 (default)
@@ -42,7 +42,7 @@ WEIGHTS=cuda/runs/<name>/ckpt.bin tools/sprt.sh   # fastchess in fastchess/
   - *Rounds:* a CUDA graph on the remaining SMs, relaunched back to back: collect (waits until MinBatch particles can progress) → backup → finalize → select → dedup → expand (queues new leaves). MinBatch exists because PMCTS self-normalises importance weights over the particles backed up together; very small batches make them meaningless.
   - A particle reaching a leaf that is still being evaluated waits there and is backed up with it.
   - The tree depends on the order in which evaluations land, so searches are **not reproducible**; Sync mode is.
-  - While the workers are resident, nothing may wait for the whole device (`cudaDeviceSynchronize`, `cudaFree`, first use of a kernel): see `Flow::start`.
+  - While the workers are resident, nothing may wait for the whole device (`cudaDeviceSynchronize`, first use of a kernel): see `Flow::start`.
 - **Time per move:** time left / 25 + 0.75 × increment, capped at a quarter of the time left. Tree reuse between moves.
 - **Nodes:** `nodes`/`nps` in the info lines, and the `go nodes` limit, count tree nodes *traversed* by the particles during selection, root and stopping node included (user decision; ~13M/s at the defaults, ~6 per particle). The `string` part has `sims` (particle simulations), `evals` (network evaluations: value + policy; cache hits excluded), `tree` (nodes in the tree) and `cachehits`. `go nodes` may overshoot by a round or two.
 - **Throughput** (startpos, 1 s, 1.17M net, untrained):
@@ -61,6 +61,7 @@ WEIGHTS=cuda/runs/<name>/ckpt.bin tools/sprt.sh   # fastchess in fastchess/
   (The earlier cohort pipeline did 0.51M evals/s with 512 in flight.) 512 saturates the evaluator; fewer in flight means fresher statistics per selection but less throughput. Below ~128, Sync is faster. The right point is an SPRT question.
 
 ## What's implemented (`cuda/`)
+- **CUDA C++ API:** the code uses CCCL's `cuda::` runtime API (`stream`, `launch`, `buffer`, `copy_bytes`, hierarchy queries, `atomic_ref`); shared helpers are in `common.cuh`. The C API remains only where 13.4 has no counterpart: graphs, stack limit, free-memory query, copying a `__device__` symbol, cuBLASLt. All work goes on explicit streams, so nothing synchronizes implicitly. In tuned kernels use `block_thread()`, not `gpu_thread.rank_as<int>(cuda::block)` (6% slower training step).
 - **`chess.cuh`:** PGX chess, host and device: move generation (serial, and a warp-parallel bitboard version of the rules used by expand; same moves in the same order), PGX move labels, the flip per ply, Zobrist hashing with the exported keys, terminal rules, the observation, game history, UCI/FEN. Replicates PGX's `INIT_ZOBRIST_HASH` quirk.
 - **`model.cuh`** (training path; matches JAX):
   - The `train/model.py` transformer, forward and backward, flax parameter layout; dimensions from the build.

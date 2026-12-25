@@ -15,6 +15,8 @@
 #include "zobrist.h"
 
 #ifdef __CUDACC__
+#include <cuda/hierarchy>
+#include <cuda/warp>
 #define HD __host__ __device__ __forceinline__
 #else
 #define HD inline
@@ -388,8 +390,8 @@ __device__ __forceinline__ uint64_t warp_xor64(uint64_t v) {
   uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32);
 #pragma unroll
   for (int o = 16; o; o >>= 1) {
-    lo ^= __shfl_xor_sync(0xffffffffu, lo, o);
-    hi ^= __shfl_xor_sync(0xffffffffu, hi, o);
+    lo ^= cuda::device::warp_shuffle_xor(lo, o).data;
+    hi ^= cuda::device::warp_shuffle_xor(hi, o).data;
   }
   return (uint64_t)hi << 32 | lo;
 }
@@ -537,8 +539,8 @@ __device__ __forceinline__ int warp_moves(const Boards& b, int castling, int ep,
     uint32_t lo = (uint32_t)evade, hi = (uint32_t)(evade >> 32);
 #pragma unroll
     for (int o = 4; o; o >>= 1) {
-      lo &= __shfl_xor_sync(0xffffffffu, lo, o);
-      hi &= __shfl_xor_sync(0xffffffffu, hi, o);
+      lo &= cuda::device::warp_shuffle_xor(lo, o).data;
+      hi &= cuda::device::warp_shuffle_xor(hi, o).data;
     }
     evade = (uint64_t)hi << 32 | lo;
   }
@@ -566,8 +568,9 @@ __device__ __forceinline__ int warp_moves(const Boards& b, int castling, int ep,
     uint64_t may = evade;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
-      const int ps = __shfl_sync(0xffffffffu, pinned, k);
-      const uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)line, k), hi = __shfl_sync(0xffffffffu, (uint32_t)(line >> 32), k);
+      const int ps = cuda::device::warp_shuffle_idx(pinned, k).data;
+      const uint32_t lo = cuda::device::warp_shuffle_idx((uint32_t)line, k).data;
+      const uint32_t hi = cuda::device::warp_shuffle_idx((uint32_t)(line >> 32), k).data;
       if (ps == from) may &= (uint64_t)hi << 32 | lo;
     }
     if (!has(b.mine, from)) continue;

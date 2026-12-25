@@ -33,7 +33,8 @@ struct Engine {
   int overhead_ms = 50;
   int nncache = 20;  // log2 entries
   bool ready = false;
-  cudaStream_t st{};
+  cuda::stream st{cuda::no_init};  // first member: outlives everything allocated on it
+  DeviceMemory mem;
   model::Model net;
   pmcts::Search search;
   pmcts::Flow flow;
@@ -51,8 +52,9 @@ struct Engine {
 
   void setup() {
     if (ready) return;
-    CK(cudaStreamCreate(&st));
-    CK(cudaDeviceSetLimit(cudaLimitStackSize, 8192));
+    st = cuda::stream(DEVICE);
+    mem = DeviceMemory(st);
+    set_stack_limit(8192);
     net.init(st, false);
     model::infer_init(net);
     if (!net.load(weights.c_str(), false)) {
@@ -63,26 +65,23 @@ struct Engine {
     cfg.N = particles;
     const int EC_PER = 64;  // average edges per node budget (legal moves average ~35)
     if (max_nodes <= 0) {   // nodes (double-buffered for re-rooting) + their edges
-      size_t free_b, total_b;
-      CK(cudaMemGetInfo(&free_b, &total_b));
       const double per_node = 2.0 * (sizeof(Pos) + 33) + 16 + EC_PER * 10.0 * 2;
       const double reserve = 4e9;  // NN cache, workspaces
-      max_nodes = (long)std::max(1e6, std::min(30e6, (free_b - reserve) * 0.9 / per_node));
+      max_nodes = (long)std::max(1e6, std::min(30e6, (mem_info().free - reserve) * 0.9 / per_node));
       std::cout << "info string tree capacity " << max_nodes << " nodes" << std::endl;
     }
-    search.init(&net, 1, cfg, (int)max_nodes, (int)std::min<long>(max_nodes * EC_PER, 0x7fffffffL), 12345);
+    search.init(st, &net, 1, cfg, (int)max_nodes, (int)std::min<long>(max_nodes * EC_PER, 0x7fffffffL), 12345);
     search.enable_cache(nncache);
-    search.T.trav = dalloc<unsigned long long>(1);  // nodes traversed, for the info lines
-    CK(cudaMemset(search.T.trav, 0, 8));
-    arena = dalloc<char>(search.work_bytes());
+    search.T.trav = mem.alloc<unsigned long long>(1, 0);  // nodes traversed, for the info lines
+    arena = mem.alloc<char>(search.work_bytes());
     search.set_arena(arena);
-    d_action = dalloc<int>(1);
-    d_v = dalloc<float>(1);
-    d_labels = dalloc<int>(MAX_STEPS + 1);
-    d_node = dalloc<int>(1);
+    d_action = mem.alloc<int>(1);
+    d_v = mem.alloc<float>(1);
+    d_labels = mem.alloc<int>(MAX_STEPS + 1);
+    d_node = mem.alloc<int>(1);
     // warm-up outside the clock: kernel loading, the round graphs of both node buffer sets
     game_init(game);
-    CK(cudaMemcpy(search.T.games, &game, sizeof(GameHist), cudaMemcpyHostToDevice));
+    upload(st, &game, 1, search.T.games);
     search.begin();
     flow.init(search, particles, min_batch, sync, workers);
     std::vector<int> keep_all(1, 0);
@@ -90,7 +89,7 @@ struct Engine {
       flow.run(4096);
       search.reroot(keep_all);
     }
-    CK(cudaDeviceSynchronize());
+    st.sync();
     have_tree = false;
     ready = true;
   }
@@ -155,7 +154,7 @@ struct Engine {
     }
     stop = false;
     const auto t0 = Clock::now();
-    CK(cudaMemcpy(search.T.games, &game, sizeof(GameHist), cudaMemcpyHostToDevice));
+    upload(st, &game, 1, search.T.games);
     // reuse the subtree of the current position if it was reached from the last searched root
     int reuse = -1;
     if (have_tree && start_key == tree_start && moves.size() >= tree_moves.size() &&
@@ -163,15 +162,15 @@ struct Engine {
       const int k = (int)(moves.size() - tree_moves.size());
       if (k == 0) reuse = 0;
       else {
-        CK(cudaMemcpy(d_labels, moves.data() + tree_moves.size(), k * 4, cudaMemcpyHostToDevice));
-        pmcts::follow_k<<<1, 1>>>(search.T, d_labels, k, d_node);
-        CK(cudaMemcpy(&reuse, d_node, 4, cudaMemcpyDeviceToHost));
+        upload(st, moves.data() + tree_moves.size(), k, d_labels);
+        cuda::launch(st, blocks<1>(1), pmcts::follow_k, search.T, d_labels, k, d_node);
+        reuse = read(st, d_node);
       }
     }
     int reused_nodes = 0;
     if (reuse >= 0) {
       search.reroot(std::vector<int>(1, reuse));
-      CK(cudaMemcpy(&reused_nodes, search.T.nnodes, 4, cudaMemcpyDeviceToHost));
+      reused_nodes = read(st, search.T.nnodes);
     } else {
       search.begin();
     }
@@ -202,9 +201,8 @@ struct Engine {
     }
     flow.finish();
     while (infinite && !stop) std::this_thread::sleep_for(std::chrono::milliseconds(2));
-    pmcts::choose_k<<<1, 32, 0, st>>>(search.T, search.C, 0, 0, d_action, d_v, nullptr);
-    int a;
-    CK(cudaMemcpy(&a, d_action, 4, cudaMemcpyDeviceToHost));
+    cuda::launch(st, blocks<32>(1), pmcts::choose_k, search.T, search.C, 0, 0, d_action, d_v, nullptr);
+    const int a = read(st, d_action);
     report(flow.evals() - evals0, flow.sims() - sims0, elapsed_ms());
     if (getenv("PMCTS_VERBOSE"))
       std::cout << "info string rounds " << flow.rounds - rounds0 << std::endl;
@@ -212,20 +210,14 @@ struct Engine {
   }
 
   unsigned long long trav0 = 0;
-  unsigned long long traversed() const {
-    unsigned long long t;
-    CK(cudaMemcpy(&t, search.T.trav, 8, cudaMemcpyDeviceToHost));
-    return t;
-  }
+  unsigned long long traversed() const { return read(st, search.T.trav); }
 
   // nodes / nps: tree nodes traversed by the particles during selection (root and stopping node
   // included). info string: sims (particles), evals (network evaluations), tree (nodes in the tree)
   void report(long evals, long sims, double ms) {
     const unsigned long long trav = traversed() - trav0;
-    float v;
-    CK(cudaMemcpy(&v, search.T.v, 4, cudaMemcpyDeviceToHost));
-    int nn;
-    CK(cudaMemcpy(&nn, search.T.nnodes, 4, cudaMemcpyDeviceToHost));
+    const float v = read(st, search.T.v);
+    const int nn = read(st, search.T.nnodes);
     std::cout << "info depth " << sims / particles << " nodes " << trav << " nps " << (long)(trav * 1000.0 / std::max(ms, 1.0))
               << " time " << (long)ms << " score cp " << score_cp(v) << " string sims " << sims << " evals " << evals
               << " tree " << nn << " cachehits " << search.cache_hits()

@@ -93,7 +93,7 @@ static Args parse(int argc, char** argv) {
 // ------------------------------------------------------------------ kernels
 
 __global__ void games_init_k(GameHist* games, int G) {
-  const int g = blockIdx.x * blockDim.x + threadIdx.x;
+  const int g = cuda::gpu_thread.rank_as<int>(cuda::grid);
   if (g < G) game_init(games[g]);
 }
 
@@ -107,27 +107,27 @@ struct Stats {  // device-side counters
 // copy finished games from staging into the replay ring with W/D/L labels
 __global__ void flush_k(const pmcts::Sample* staging, pmcts::Sample* replay, long cap, Stats* st,
                         const int* fin_game, const int* fin_len, const int* fin_plies, const float* fin_res) {
-  const int i = blockIdx.x;
+  const int i = cuda::block.rank_as<int>(cuda::grid);
   if (i >= st->nfin) return;
   const int g = fin_game[i], n = fin_len[i], plies = fin_plies[i];
   const float r = fin_res[i];
   __shared__ unsigned long long base;
-  if (threadIdx.x == 0) {
-    base = atomicAdd(&st->replay_total, (unsigned long long)n);
-    atomicAdd(&st->games, 1ull);
-    atomicAdd(&st->plies_in_games, (unsigned long long)plies);
-    if (r != 0.f) atomicAdd(&st->decisive, 1ull);
+  if (block_thread() == 0) {
+    base = fetch_add(st->replay_total, n);
+    fetch_add(st->games, 1);
+    fetch_add(st->plies_in_games, plies);
+    if (r != 0.f) fetch_add(st->decisive, 1);
   }
   __syncthreads();
   constexpr int W = sizeof(pmcts::Sample) / 4;
   const uint32_t* src = (const uint32_t*)(staging + (long)g * (MAX_STEPS + 1));
-  for (long w = threadIdx.x; w < (long)n * W; w += blockDim.x) {
+  for (long w = block_thread(); w < (long)n * W; w += cuda::gpu_thread.count_as<int>(cuda::block)) {
     const long j = w / W;
     uint32_t* dst = (uint32_t*)(replay + (long)((base + j) % cap));
     dst[w % W] = src[w];
   }
   __syncthreads();
-  for (int j = threadIdx.x; j < n; j += blockDim.x) {
+  for (int j = block_thread(); j < n; j += cuda::gpu_thread.count_as<int>(cuda::block)) {
     pmcts::Sample& smp = replay[(long)((base + j) % cap)];
     // the sample's side to move made the last move iff (plies - 1 - ply) is even
     const float z = ((plies - 1 - smp.obs.step) % 2 == 0) ? r : -r;
@@ -138,27 +138,28 @@ __global__ void flush_k(const pmcts::Sample* staging, pmcts::Sample* replay, lon
 // training batch: random replay samples -> compact obs, legal masks, targets
 __global__ void gather_k(const pmcts::Sample* replay, long size, uint64_t seed, ObsC* obs, uint32_t* legal,
                          int16_t* pidx, __half* pval, int8_t* z) {
-  const int b = blockIdx.x;
+  const int b = cuda::block.rank_as<int>(cuda::grid);
   __shared__ long idx;
-  if (threadIdx.x == 0) idx = (long)(pmcts::mix64(seed ^ ((uint64_t)b * 0x9e3779b97f4a7c15ull)) % (unsigned long long)size);
+  if (block_thread() == 0) idx = (long)(pmcts::mix64(seed ^ ((uint64_t)b * 0x9e3779b97f4a7c15ull)) % (unsigned long long)size);
   __syncthreads();
   const pmcts::Sample& s = replay[idx];
-  for (int i = threadIdx.x; i < (int)sizeof(ObsC) / 4; i += blockDim.x)
+  for (int i = block_thread(); i < (int)sizeof(ObsC) / 4; i += cuda::gpu_thread.count_as<int>(cuda::block))
     ((uint32_t*)(obs + b))[i] = ((const uint32_t*)&s.obs)[i];
-  for (int i = threadIdx.x; i < pmcts::POL_K; i += blockDim.x) {
+  for (int i = block_thread(); i < pmcts::POL_K; i += cuda::gpu_thread.count_as<int>(cuda::block)) {
     pidx[(long)b * pmcts::POL_K + i] = s.pidx[i];
     pval[(long)b * pmcts::POL_K + i] = s.pval[i];
   }
   constexpr int LW = model::NA / 32 + 1;
-  for (int i = threadIdx.x; i < LW; i += blockDim.x) legal[(long)b * LW + i] = 0u;
+  for (int i = block_thread(); i < LW; i += cuda::gpu_thread.count_as<int>(cuda::block)) legal[(long)b * LW + i] = 0u;
   __syncthreads();
-  if (threadIdx.x == 0) {
+  if (block_thread() == 0) {
     z[b] = s.wdl;
     Pos p;
     obs_to_pos(s.obs, p);
     int16_t mv[MAX_MOVES];
     const int n = legal_moves(p, mv);
-    for (int i = 0; i < n; i++) atomicOr(&legal[(long)b * LW + (mv[i] >> 5)], 1u << (mv[i] & 31));
+    for (int i = 0; i < n; i++)
+      device_atomic(legal[(long)b * LW + (mv[i] >> 5)]).fetch_or(1u << (mv[i] & 31), cuda::memory_order_relaxed);
   }
 }
 
@@ -168,9 +169,9 @@ int main(int argc, char** argv) {
   Args a = parse(argc, argv);
   mkdir(a.out_dir.c_str(), 0755);
   FILE* logf = fopen((a.out_dir + "/log.jsonl").c_str(), "a");
-  cudaStream_t st;
-  CK(cudaStreamCreate(&st));
-  CK(cudaDeviceSetLimit(cudaLimitStackSize, 8192));
+  const cuda::stream st{DEVICE};  // everything is ordered on this stream
+  DeviceMemory mem(st);
+  set_stack_limit(8192);
 
   model::Model net;
   net.init(st, true);
@@ -194,38 +195,36 @@ int main(int argc, char** argv) {
   const int G = a.games;
   const int NC = 1 + cfg.N * (cfg.M + 1), EC = NC * 218;  // a tree never holds more than N*(M+1) nodes
   pmcts::Search search;
-  search.init(&net, G, cfg, NC, EC, a.seed * 7919 + 13, 512);
+  search.init(st, &net, G, cfg, NC, EC, a.seed * 7919 + 13, 512);
   if (a.full_prob <= 0.f || a.full_prob > 1.f || a.cheap_iters < 1 || a.cheap_iters > cfg.M) usage();
   search.set_budget(cfg.N * cfg.M, cfg.N * a.cheap_iters, a.full_prob);
   search.enable_cache(a.nncache);
 
   // one arena shared by the inference (self-play) and training workspaces: they never overlap in time
   const size_t inf_bytes = search.work_bytes(), tr_bytes = model::Work::bytes(a.train_batch, true);
-  char* arena = dalloc<char>(std::max(inf_bytes, tr_bytes));
+  char* arena = mem.alloc<char>(std::max(inf_bytes, tr_bytes));
   search.set_arena(arena);
   model::Work tw;
   tw.carve(arena, a.train_batch, true);
 
-  pmcts::Sample* replay = dalloc<pmcts::Sample>(a.buffer_capacity);
-  pmcts::Sample* staging = dalloc<pmcts::Sample>((size_t)G * (MAX_STEPS + 1));
-  ObsC* tobs = dalloc<ObsC>(a.train_batch);
-  int* fin_game = dalloc<int>(G);
-  int* fin_len = dalloc<int>(G);
-  int* fin_plies = dalloc<int>(G);
-  float* fin_res = dalloc<float>(G);
-  Stats* dst = dalloc<Stats>(1);
-  CK(cudaMemset(dst, 0, sizeof(Stats)));
+  pmcts::Sample* replay = mem.alloc<pmcts::Sample>(a.buffer_capacity);
+  pmcts::Sample* staging = mem.alloc<pmcts::Sample>((size_t)G * (MAX_STEPS + 1));
+  ObsC* tobs = mem.alloc<ObsC>(a.train_batch);
+  int* fin_game = mem.alloc<int>(G);
+  int* fin_len = mem.alloc<int>(G);
+  int* fin_plies = mem.alloc<int>(G);
+  float* fin_res = mem.alloc<float>(G);
+  Stats* dst = mem.alloc<Stats>(1, 0);
   const pmcts::FinishedGames fin{&dst->nfin, fin_game, fin_len, fin_plies, fin_res};
-  float* loss_stats = dalloc<float>(4);
-  games_init_k<<<cdiv(G, 64), 64, 0, st>>>(search.T.games, G);
-  CK(cudaStreamSynchronize(st));
-  size_t free_b, total_b;
-  CK(cudaMemGetInfo(&free_b, &total_b));
+  float* loss_stats = mem.alloc<float>(4);
+  cuda::launch(st, cuda::distribute<64>(G), games_init_k, search.T.games, G);
+  st.sync();
+  const MemInfo vram = mem_info();
   printf("model %.2fM params | games %d, PMCTS N=%d M=%d eta=%.2f, full-search prob %.2f (cheap M=%d) | train batch %d, replay %ld | "
          "workspace %.1f GB, replay %.1f GB, staging %.1f GB, free %.1f / %.1f GB\n",
          net.lay.count() / 1e6, G, cfg.N, cfg.M, cfg.eta, a.full_prob, a.cheap_iters, a.train_batch, a.buffer_capacity,
-         std::max(inf_bytes, tr_bytes) / 1e9, a.buffer_capacity * 800.0 / 1e9, G * 513.0 * 800 / 1e9, free_b / 1e9,
-         total_b / 1e9);
+         std::max(inf_bytes, tr_bytes) / 1e9, a.buffer_capacity * 800.0 / 1e9, G * 513.0 * 800 / 1e9, vram.free / 1e9,
+         vram.total / 1e9);
   fflush(stdout);
 
   const auto t_start = Clock::now();
@@ -242,14 +241,15 @@ int main(int argc, char** argv) {
     const long evals0 = search.evals, moves0 = search.moves;
     const unsigned long long hits0 = search.cache_hits();
     while (search.moves - moves0 < (long)a.seg_len * G) {
-      CK(cudaMemsetAsync(&dst->nfin, 0, 4, st));
+      fill(st, &dst->nfin, 1, 0);
       search.step(a.random_plies, pmcts::Search::mix64_host(rng++), staging, fin);
-      flush_k<<<G, 256, 0, st>>>(staging, replay, a.buffer_capacity, dst, fin_game, fin_len, fin_plies, fin_res);
+      cuda::launch(st, blocks<256>(G), flush_k, staging, replay, a.buffer_capacity, dst, fin_game, fin_len, fin_plies,
+                   fin_res);
     }
     unsigned long long rs[4];
-    CK(cudaMemcpyAsync(rs, search.stats, 32, cudaMemcpyDeviceToHost, st));
-    CK(cudaMemcpyAsync(&hs, dst, sizeof(Stats), cudaMemcpyDeviceToHost, st));
-    CK(cudaStreamSynchronize(st));
+    copy(st, search.stats, 4, rs);
+    copy(st, dst, 1, &hs);
+    st.sync();
     const double t_sp = std::chrono::duration<double>(Clock::now() - t0).count();
     const long total = (long)hs.replay_total, size = std::min(total, a.buffer_capacity);
     const long fresh = total - (long)prev.replay_total;
@@ -262,14 +262,14 @@ int main(int argc, char** argv) {
       train_carry += a.replay_ratio * fresh / a.train_batch;
       n_steps = (int)train_carry;
       train_carry -= n_steps;
-      CK(cudaMemsetAsync(loss_stats, 0, 16, st));
+      fill(st, loss_stats, 4, 0);
       for (int s = 0; s < n_steps; s++) {
-        gather_k<<<a.train_batch, 128, 0, st>>>(replay, size, pmcts::Search::mix64_host(rng++), tobs, tw.legal,
-                                                tw.pidx, tw.pval, tw.z);
-        model::encode_obs_k<<<a.train_batch, 256, 0, st>>>(tobs, a.train_batch, tw.obs);
+        cuda::launch(st, blocks<128>(a.train_batch), gather_k, replay, size, pmcts::Search::mix64_host(rng++), tobs,
+                     tw.legal, tw.pidx, tw.pval, tw.z);
+        cuda::launch(st, blocks<256>(a.train_batch), model::encode_obs_k, tobs, a.train_batch, tw.obs);
         model::forward(net, tw, a.train_batch);
-        model::loss_k<<<a.train_batch, 256, 0, st>>>(tw.pol, tw.wdl, tw.legal, tw.pidx, tw.pval, tw.z, a.train_batch,
-                                                     tw.dpol, tw.dwdl, loss_stats);
+        cuda::launch(st, blocks<256>(a.train_batch), model::loss_k, tw.pol, tw.wdl, tw.legal, tw.pidx, tw.pval, tw.z,
+                     a.train_batch, tw.dpol, tw.dwdl, loss_stats);
         model::backward(net, tw, a.train_batch);
         model::adamw_step(net, a.lr, a.warmup_steps, a.weight_decay, a.grad_clip);
         samples_trained += a.train_batch;
@@ -279,10 +279,10 @@ int main(int argc, char** argv) {
     }
     float ls[4] = {0, 0, 0, 0}, gn2 = 0.f;
     if (trained) {
-      CK(cudaMemcpyAsync(ls, loss_stats, 16, cudaMemcpyDeviceToHost, st));
-      CK(cudaMemcpyAsync(&gn2, net.scratch, 4, cudaMemcpyDeviceToHost, st));
+      copy(st, loss_stats, 4, ls);
+      copy(st, net.scratch, 1, &gn2);
     }
-    CK(cudaStreamSynchronize(st));
+    st.sync();
     const double t_tr = std::chrono::duration<double>(Clock::now() - t1).count();
     seg++;
 

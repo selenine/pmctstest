@@ -57,13 +57,13 @@ HD void replay(int b, int T, int B, const int16_t* acts, GameHist& g, Out o) {
 }
 
 __global__ void replay_kernel(int T, int B, const int16_t* acts, GameHist* games, Out o) {
-  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  const int b = cuda::gpu_thread.rank_as<int>(cuda::grid);
   if (b < B) replay(b, T, B, acts, games[b], o);
 }
 
 // warp-parallel rules: play lab[i] from in[i] (one warp each), then the new position's legal moves
 __global__ void warp_rules_kernel(int N, const Pos* in, const int16_t* lab, Pos* out, int16_t* moves, int* cnt, uint8_t* flags) {
-  const int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+  const int i = cuda::warp.rank_as<int>(cuda::grid), lane = cuda::gpu_thread.rank_as<int>(cuda::warp);
   if (i >= N) return;
   WarpPos q;
   warp_play(in[i], lab[i], lane, q);
@@ -74,7 +74,7 @@ __global__ void warp_rules_kernel(int N, const Pos* in, const int16_t* lab, Pos*
   const int m = warp_moves(b, q.castling, q.ep, lane, mv, &check);
   int incl = m;
   for (int o = 1; o < 32; o <<= 1) {
-    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+    const int v = cuda::device::warp_shuffle_up(incl, o).data;
     if (lane >= o) incl += v;
   }
   for (int k = 0; k < m; k++)
@@ -149,30 +149,19 @@ static bool check_warp_rules() {
     lab.push_back((int16_t)pick);
   }
   const int N = (int)in.size();
-  Pos *din, *dout;
-  int16_t *dlab, *dmv;
-  int* dn;
-  uint8_t* dfl;
-  CK(cudaMalloc(&din, N * sizeof(Pos)));
-  CK(cudaMalloc(&dout, N * sizeof(Pos)));
-  CK(cudaMalloc(&dlab, N * 2l));
-  CK(cudaMalloc(&dmv, (size_t)N * MAX_MOVES * 2));
-  CK(cudaMalloc(&dn, N * 4l));
-  CK(cudaMalloc(&dfl, N));
-  CK(cudaMemcpy(din, in.data(), N * sizeof(Pos), cudaMemcpyHostToDevice));
-  CK(cudaMemcpy(dlab, lab.data(), N * 2l, cudaMemcpyHostToDevice));
-  warp_rules_kernel<<<(N + 7) / 8, 256>>>(N, din, dlab, dout, dmv, dn, dfl);
-  CK(cudaGetLastError());
-  CK(cudaDeviceSynchronize());
-  std::vector<Pos> out(N);
-  std::vector<int16_t> gmv((size_t)N * MAX_MOVES);
-  std::vector<int> gn(N);
-  std::vector<uint8_t> fl(N);
-  CK(cudaMemcpy(out.data(), dout, N * sizeof(Pos), cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(gmv.data(), dmv, gmv.size() * 2, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(gn.data(), dn, N * 4l, cudaMemcpyDeviceToHost));
-  CK(cudaMemcpy(fl.data(), dfl, N, cudaMemcpyDeviceToHost));
-  for (void* q : {(void*)din, (void*)dout, (void*)dlab, (void*)dmv, (void*)dn, (void*)dfl}) CK(cudaFree(q));
+  const cuda::stream st{DEVICE};
+  DeviceMemory mem(st);
+  Pos *din = mem.alloc<Pos>(N), *dout = mem.alloc<Pos>(N);
+  int16_t *dlab = mem.alloc<int16_t>(N), *dmv = mem.alloc<int16_t>((size_t)N * MAX_MOVES);
+  int* dn = mem.alloc<int>(N);
+  uint8_t* dfl = mem.alloc<uint8_t>(N);
+  upload(st, in, din);
+  upload(st, lab, dlab);
+  cuda::launch(st, blocks<256>((N + 7) / 8), warp_rules_kernel, N, din, dlab, dout, dmv, dn, dfl);
+  const std::vector<Pos> out = download(st, dout, N);
+  const std::vector<int16_t> gmv = download(st, dmv, (size_t)N * MAX_MOVES);
+  const std::vector<int> gn = download(st, dn, N);
+  const std::vector<uint8_t> fl = download(st, dfl, N);
   long bad_pos = 0, bad_mv = 0, bad_fl = 0, checks = 0, eps = 0, castles = 0, promos = 0, mates = 0, insuf = 0;
   for (int i = 0; i < N; i++) {
     Pos p = in[i];
@@ -306,22 +295,18 @@ int main(int argc, char** argv) {
   const char* names[6] = {"mask", "obsb", "obss", "hash", "term", "rew"};
   // GPU
   {
-    void* d[6];
-    for (int i = 0; i < 6; i++) { CK(cudaMalloc(&d[i], S * sizes[i])); CK(cudaMemset(d[i], 0, S * sizes[i])); }
-    Out o{(uint8_t*)d[0], (uint8_t*)d[1], (float*)d[2], (uint32_t*)d[3], (uint8_t*)d[4], (float*)d[5]};
-    int16_t* dacts;
-    GameHist* games;
-    CK(cudaMalloc(&dacts, acts.size() * 2));
-    CK(cudaMemcpy(dacts, acts.data(), acts.size() * 2, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&games, sizeof(GameHist) * B));
-    CK(cudaDeviceSetLimit(cudaLimitStackSize, 16384));
-    replay_kernel<<<(B + 63) / 64, 64>>>(T, B, dacts, games, o);
-    CK(cudaGetLastError());
-    CK(cudaDeviceSynchronize());
-    std::vector<uint8_t> h;
+    const cuda::stream st{DEVICE};
+    DeviceMemory mem(st);
+    uint8_t* d[6];
+    for (int i = 0; i < 6; i++) d[i] = mem.alloc<uint8_t>(S * sizes[i], 0);
+    Out o{d[0], d[1], (float*)d[2], (uint32_t*)d[3], d[4], (float*)d[5]};
+    int16_t* dacts = mem.alloc<int16_t>(acts.size());
+    upload(st, acts, dacts);
+    GameHist* games = mem.alloc<GameHist>(B);
+    set_stack_limit(16384);
+    cuda::launch(st, cuda::distribute<64>(B), replay_kernel, T, B, dacts, games, o);
     for (int i = 0; i < 6; i++) {
-      h.resize(S * sizes[i]);
-      CK(cudaMemcpy(h.data(), d[i], h.size(), cudaMemcpyDeviceToHost));
+      const std::vector<uint8_t> h = download(st, d[i], S * sizes[i]);
       save(std::string("gpu_") + names[i] + ".bin", h.data(), h.size());
     }
   }

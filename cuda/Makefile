@@ -1,4 +1,4 @@
-# RTX 5090 = sm_120 (needs nvcc >= 12.8). Override ARCH for other GPUs, e.g. make ARCH=sm_89 (4070).
+# RTX 5090 = sm_120 (CUDA >= 13.4: the code uses the cuda:: C++ runtime API of its CCCL, 3.4). Override ARCH for other GPUs, e.g. make ARCH=sm_89 (4070).
 ARCH ?= sm_120
 NVCC ?= nvcc
 HOSTCXX ?= $(shell command -v g++-14 || echo g++)

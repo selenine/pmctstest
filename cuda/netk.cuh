@@ -42,7 +42,7 @@ struct NetW {  // device pointers, by value
 // src [K, N] fp32 (row stride ld, rows >= Ks and columns >= Ns are zero) -> A fragments
 // [N / 16][K / 16][lane]: a[0], a[1] = outputs g, g + 8 at inputs 2c, 2c+1; a[2], a[3] at inputs + 8
 __global__ void pack_frag_k(const float* src, int Ks, int Ns, int ld, int K, int N, uint4* dst) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int i = cuda::gpu_thread.rank_as<int>(cuda::grid);
   if (i >= K / 16 * (N / 16) * 32) return;
   const int lane = i & 31, ks = (i >> 5) % (K / 16), mt = (i >> 5) / (K / 16), g = lane >> 2, c = lane & 3;
   auto at = [&](int k, int n) { return k < Ks && n < Ns ? src[(long)k * ld + n] : 0.f; };
@@ -60,7 +60,7 @@ constexpr int SM_PROF = NK_SMEM;
 #define NK_T(i)                                                          \
   do {                                                                   \
     __syncthreads();                                                     \
-    if (threadIdx.x == 0) {                                              \
+    if (block_thread() == 0) {                                              \
       unsigned* q_ = (unsigned*)(sm + SM_PROF);                          \
       const unsigned t_ = clock();                                       \
       if (i) q_[i] += t_ - q_[0];                                        \
@@ -69,7 +69,7 @@ constexpr int SM_PROF = NK_SMEM;
     }                                                                    \
   } while (0)
 #define NK_PROF_END()                                                    \
-  if (blockIdx.x == 3 && threadIdx.x == 0)                               \
+  if (cuda::block.rank_as<int>(cuda::grid) == 3 && block_thread() == 0)                               \
     for (int k_ = 1; k_ < 32; k_++) nk_prof[k_] += ((unsigned*)(sm + SM_PROF))[k_];
 constexpr int NK_SMEM_ALLOC = NK_SMEM + 128;
 #else
@@ -196,7 +196,7 @@ __device__ __forceinline__ void reduce_scatter8(float (&v)[NV], int g) {
     for (int i = 0; i < NV / 2; i++)
       if (i < n) {
         const float lo_v = v[i], hi_v = v[i + n];
-        v[i] = (hi ? hi_v : lo_v) + __shfl_xor_sync(0xffffffffu, hi ? lo_v : hi_v, 4 << s);
+        v[i] = (hi ? hi_v : lo_v) + cuda::device::warp_shuffle_xor(hi ? lo_v : hi_v, 4 << s).data;
       }
     n /= 2;
   }
@@ -526,8 +526,8 @@ __device__ __forceinline__ void nk_attn_tile(const char* sm, uint32_t sb, int hh
     }
 #pragma unroll
   for (int i = 1; i < 4; i <<= 1) {
-    m0 = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, i));
-    m1 = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, i));
+    m0 = fmaxf(m0, cuda::device::warp_shuffle_xor(m0, i).data);
+    m1 = fmaxf(m1, cuda::device::warp_shuffle_xor(m1, i).data);
   }
   float s0 = 0.f, s1 = 0.f;
 #pragma unroll
@@ -539,8 +539,8 @@ __device__ __forceinline__ void nk_attn_tile(const char* sm, uint32_t sb, int hh
     }
 #pragma unroll
   for (int i = 1; i < 4; i <<= 1) {
-    s0 += __shfl_xor_sync(0xffffffffu, s0, i);
-    s1 += __shfl_xor_sync(0xffffffffu, s1, i);
+    s0 += cuda::device::warp_shuffle_xor(s0, i).data;
+    s1 += cuda::device::warp_shuffle_xor(s1, i).data;
   }
   const float i0 = __frcp_rn(s0), i1 = __frcp_rn(s1);
 #pragma unroll
@@ -656,7 +656,7 @@ template <bool FULL>
 __device__ __forceinline__ void nk_body(const NetW& W, const chess::ObsC* obs, const bf16* dense, __half* og,
                                         char* sm, float (&x)[NTT][4]) {
   const uint32_t sb = nk_smem(sm);
-  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+  const int tid = block_thread(), w = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
   const int hh = w >> 1, feat = w * 16 + g;
   ResP<8, 4> emb;
   emb.fetch(W.embed, W.embed_b, tid);
@@ -790,7 +790,7 @@ __device__ __forceinline__ void nk_body(const NetW& W, const chess::ObsC* obs, c
             *(uint32_t*)(sm + SM_H + (hh * DH + g + n * 8) * RB + 128 + 4 * c) = nk_movt(o[n][0]);
         } else if (g < 2) {
 #pragma unroll
-          for (int n = 0; n < 4; n++) *(uint32_t*)(og + (2l * blockIdx.x + g) * D + hh * DH + 8 * n + 2 * c) = o[n][0];
+          for (int n = 0; n < 4; n++) *(uint32_t*)(og + (2l * cuda::block.rank_as<int>(cuda::grid) + g) * D + hh * DH + 8 * n + 2 * c) = o[n][0];
         }
       }
     }
@@ -816,12 +816,12 @@ __global__ void __launch_bounds__(NW * 32, 1)
           float* __restrict__ xg) {
   extern __shared__ __align__(128) char nk_sm[];
   char* sm = nk_sm;
-  const long b = blockIdx.x;
+  const long b = cuda::block.rank_as<int>(cuda::grid);
   float x[NTT][4];
   nk_body<false>(W, obs + b, dense ? dense + b * T * NFP : nullptr, og, sm, x);
-  const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+  const int lane = cuda::gpu_thread.rank_as<int>(cuda::warp), g = lane >> 2, c = lane & 3;
   if (c == 0) {
-    float* d = xg + 2 * b * D + (threadIdx.x >> 5) * 16 + g;
+    float* d = xg + 2 * b * D + (block_thread() >> 5) * 16 + g;
     d[0] = x[8][0]; d[D] = x[8][1]; d[8] = x[8][2]; d[D + 8] = x[8][3];
   }
   NK_PROF_END();
@@ -833,8 +833,8 @@ __global__ void __launch_bounds__(NW * 32, 1)
   extern __shared__ __align__(128) char nk_sm[];
   char* sm = nk_sm;
   const uint32_t sb = nk_smem(sm);
-  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
-  const int f = w * 16 + g, row0 = blockIdx.x * NTOK;
+  const int tid = block_thread(), w = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+  const int f = w * 16 + g, row0 = cuda::block.rank_as<int>(cuda::grid) * NTOK;
   float x[NTT][4];
 #pragma unroll
   for (int j = 0; j < NTT; j++) {
@@ -896,7 +896,7 @@ __device__ __forceinline__ float move_logits(const HeadW& H, const float* pol, c
     for (int i = 0; i < 16; i++)
       if (i < h) {
         const float lo_v = v[i], hi_v = v[i + h];
-        v[i] = (hi ? hi_v : lo_v) + __shfl_xor_sync(0xffffffffu, hi ? lo_v : hi_v, h);
+        v[i] = (hi ? hi_v : lo_v) + cuda::device::warp_shuffle_xor(hi ? lo_v : hi_v, h).data;
       }
   }
   return base + lane < n ? v[0] + H.polb[mine] : -INFINITY;
@@ -920,11 +920,9 @@ __device__ __forceinline__ float value_head(const HeadW& H, const float* val, in
 inline void netk_refresh(Model& m) {
   constexpr int NPT = 32;  // position projection columns, padded to two output tiles
   if (!m.netk) {
-    CK(cudaFuncSetAttribute(net_k, cudaFuncAttributeMaxDynamicSharedMemorySize, NK_SMEM_ALLOC));
-    CK(cudaFuncSetAttribute(net_tail_k, cudaFuncAttributeMaxDynamicSharedMemorySize, NK_SMEM_ALLOC));
     const size_t per = (size_t)D * NPT + RK * PT + D * 3 * D + D * D + 2 * (size_t)D * DM;  // weights / layer
-    uint4* q = (uint4*)dalloc<bf16>((size_t)NFP * D + L * per);
-    NetW* w = new NetW;
+    uint4* q = (uint4*)m.mem.alloc<bf16>((size_t)NFP * D + L * per);
+    auto w = std::make_shared<NetW>();
     auto take = [&](const uint4*& p, size_t n) { p = q; q += n / 8; };
     take(w->embed, (size_t)NFP * D);
     w->embed_b = m.p(m.lay.embed_b);
@@ -939,9 +937,10 @@ inline void netk_refresh(Model& m) {
     }
     m.netk = w;
   }
-  const NetW& w = *(const NetW*)m.netk;
+  const NetW& w = *m.netk;
   auto pack = [&](const float* src, int Ks, int Ns, int K, int N, const uint4* dst) {
-    pack_frag_k<<<cdiv(K / 16 * (N / 16) * 32, 256), 256, 0, m.st>>>(src, Ks, Ns, Ns, K, N, const_cast<uint4*>(dst));
+    cuda::launch(m.st, cuda::distribute<256>(K / 16 * (N / 16) * 32), pack_frag_k, src, Ks, Ns, Ns, K, N,
+                 const_cast<uint4*>(dst));
   };
   pack(m.p(m.lay.embed_k), NF, D, NFP, D, w.embed);
   for (int l = 0; l < L; l++) {
@@ -963,15 +962,17 @@ inline void infer_init(Model& m) {
 
 // Inference: obs (compact; null: dense w.obs, tests) -> final VAL / POL rows w.xfs [2B, D]. The heads
 // are applied by the consumer (pmcts.cuh write_priors_k: legal moves only) or by infer_heads.
-inline void forward_infer(Model& m, Work& w, int B, cudaStream_t s, const chess::ObsC* obs) {
-  const NetW& nw = *(const NetW*)m.netk;
-  net_k<<<B, NW * 32, NK_SMEM_ALLOC, s>>>(nw, obs, obs ? nullptr : w.obs, w.og, w.xgf);
-  net_tail_k<<<cdiv(B, TAIL_POS), NW * 32, NK_SMEM_ALLOC, s>>>(nw, w.og, w.xgf, B, w.xfs);
-  CK(cudaGetLastError());
+inline void forward_infer(Model& m, Work& w, int B, cuda::stream_ref s, const chess::ObsC* obs) {
+  const NetW& nw = *m.netk;
+  cuda::launch(s, blocks<NW * 32>(B, shared_bytes<NK_SMEM_ALLOC>()), net_k, nw,
+               obs, obs ? nullptr : w.obs, w.og, w.xgf);
+  cuda::launch(s,
+               blocks<NW * 32>(cdiv(B, TAIL_POS), shared_bytes<NK_SMEM_ALLOC>()),
+               net_tail_k, nw, w.og, w.xgf, B, w.xfs);
 }
 
 // all policy logits w.pol [B, NA] and w.wdl [B, 3] from w.xfs (tests, benchmarks)
-inline void infer_heads(Model& m, Work& w, int B, cudaStream_t s) {
+inline void infer_heads(Model& m, Work& w, int B, cuda::stream_ref s) {
   const Layout& lay = m.lay;
   linear_fwd(m.gemm, s, B, D, 3, w.xfs, CUDA_R_32F, 2 * D, m.p(lay.val_k), CUDA_R_32F, w.wdl, CUDA_R_32F, 3,
              m.p(lay.val_b));
