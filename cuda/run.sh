@@ -12,12 +12,12 @@ make -s build/train
 GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)
 VRAM_GB=$(( $(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -1) / 1024 ))
 
-# GPU memory (1.17M model, N=4 M=150): PMCTS trees ~2.8 MB/game (nodes + 218 edge slots each,
-# double-buffered for re-rooting), staging 0.4 MB/game, replay 800 B/sample, inference workspace
-# fixed at 3.5 GB (16K-position forwards), NN cache 0.9 GB. Everything (replay included) is in VRAM;
-# the replay buffer takes what the trees leave (window ~30% of the 40M-sample run on the 5090).
+# GPU memory (1.17M model, N=4 M=150): PMCTS trees ~1.4 MB/game (nodes + 218 edge slots each) + 0.7 GB
+# of scratch trees for re-rooting, staging 0.4 MB/game, replay 800 B/sample, workspace 2.7 GB (training),
+# NN cache 0.9 GB. Everything (replay included) is in VRAM. The replay window (~30% of the 40M-sample
+# run) is a training choice: on the 5090 there is room for ~10M more samples.
 case "$GPU" in
-  *5090*) TAG=5090; G=4096; TB=2048; BUF=12000000 ;;   # ~30 GB of 32
+  *5090*) TAG=5090; G=4096; TB=2048; BUF=12000000 ;;   # ~24 GB of 32
   *)      TAG=gpu
           if   [ "$VRAM_GB" -ge 30 ]; then G=4096; TB=2048; BUF=12000000
           elif [ "$VRAM_GB" -ge 20 ]; then G=2048; TB=1024; BUF=6000000

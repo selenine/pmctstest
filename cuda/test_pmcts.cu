@@ -247,7 +247,22 @@ __global__ void check_history_k(Trees T, int* bad, int* checked, int* deep) {
   if (dnode >= 8) atomicAdd(deep, 1);
 }
 
+// the observations and cache keys that expand_k queued vs the serial node_obs / obs_key
+__global__ void check_obs_k(Trees T, int* bad, int* checked, int* reps) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot >= T.counters[1]) return;
+  ObsC o;
+  node_obs(T, T.ev_tree[slot], T.ev_node[slot], o);
+  const uint8_t *a = (const uint8_t*)&o, *b = (const uint8_t*)&T.ev_obs[slot];
+  bool same = T.ev_key[slot] == obs_key(o);
+  for (int i = 0; i < (int)sizeof(ObsC); i++) same &= a[i] == b[i];
+  atomicAdd(checked, 1);
+  if (!same) atomicAdd(bad, 1);
+  if (o.rep1) atomicAdd(reps, 1);
+}
+
 int main() {
+  setenv("CUDA_MODULE_LOADING", "EAGER", 0);  // no kernel loading while Flow's workers are resident
   // positions: start, random openings, a mate-in-1 for the side to move, a few random middlegames
   const int G = 16;  // trees 12..15 repeat the games of trees 0, 2, 6, 7 (NN-cache hits)
   std::vector<GameHist> games(G);
@@ -281,7 +296,7 @@ int main() {
     Search S;
     S.fake = true;
     const int NC = 1 + C.N * (2 * C.M + 1), EC = NC * 218;
-    S.init(nullptr, G, C, NC, EC, 1234 + N);
+    S.init(nullptr, G, C, NC, EC, 1234 + N, N == 1 ? 0 : N == 4 ? 3 : 5);
     S.enable_cache(14);
     std::vector<GameHist> gm = games;
     CK(cudaMemcpy(S.T.games, gm.data(), sizeof(GameHist) * G, cudaMemcpyHostToDevice));
@@ -416,10 +431,18 @@ int main() {
     }
   }
 
-  // ---- cohort pipeline (engine, one tree): K = 1 must equal the CPU reference exactly; K > 1 must
-  // be deterministic and account for every particle at the root
+  // ---- continuous batching (engine, one tree): sync mode must equal the CPU reference exactly;
+  // otherwise the order of evaluations is free, and the finished tree must be consistent: every
+  // particle accounted for at every node, no pending node or statistics left, finite values in [-1, 1]
   {
-    struct Dump { int n; std::vector<float> v, M; std::vector<int> npass; std::vector<std::string> path; };
+    struct Dump {
+      int n;
+      std::vector<float> v, M, S1;
+      std::vector<int> npass, parent, touched;
+      std::vector<int16_t> nedge;
+      std::vector<uint8_t> term;
+      std::vector<std::string> path;
+    };
     auto dump1 = [](Search& S, int NC, int EC) {
       Dump d;
       CK(cudaDeviceSynchronize());
@@ -428,8 +451,12 @@ int main() {
       CK(cudaMemcpy(d.v.data(), S.T.v, NC * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(d.M.data(), S.T.Mm, NC * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(d.npass.data(), S.T.npass, NC * 4, cudaMemcpyDeviceToHost));
-      std::vector<int> parent(NC), edge0(NC), echild(EC);
-      std::vector<int16_t> nedge(NC), eact(EC);
+      std::vector<int> &parent = d.parent, edge0(NC), echild(EC);
+      std::vector<int16_t> &nedge = d.nedge, eact(EC);
+      parent.resize(NC); nedge.resize(NC); d.S1.resize(NC); d.touched.resize(NC); d.term.resize(NC);
+      CK(cudaMemcpy(d.S1.data(), S.T.S1, NC * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d.touched.data(), S.T.touched, NC * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d.term.data(), S.T.term, NC, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(parent.data(), S.T.parent, NC * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(edge0.data(), S.T.edge0, NC * 4, cudaMemcpyDeviceToHost));
       CK(cudaMemcpy(nedge.data(), S.T.nedge, NC * 2, cudaMemcpyDeviceToHost));
@@ -445,77 +472,74 @@ int main() {
       return d;
     };
     for (int gsel : {0, 1, 7, 9}) {
-      for (int K : {1, 4}) {
-        const int Cc = 16, iters = 14;
-        Dump runs[2];
+      for (int mode = 0; mode < 3; mode++) {  // sync; continuous; continuous with the NN cache
+        const bool sync = mode == 0;
+        const int F = sync ? 16 : 64, sims = sync ? 16 * 14 : 6000;
         RTree R;
         GameHist gm = games[gsel];
-        for (int rep = 0; rep < (K == 1 ? 1 : 2); rep++) {
-          Config C;
-          C.N = Cc * K;
-          Search S;
-          S.fake = true;
-          const int NC = 1 + Cc * (iters + 2), EC = NC * 218;
-          S.init(nullptr, 1, C, NC, EC, 777 + gsel);
-          CK(cudaMemcpy(S.T.games, &gm, sizeof(GameHist), cudaMemcpyHostToDevice));
-          S.begin();
-          Pipeline pipe;
-          pipe.init(S, Cc, K, 24, 2);
-          if (K == 1) {
-            Config RC = C;
-            RC.N = Cc;
-            R.game = &gm;
-            R.C = RC;
-            RNode root;
-            root.pos = gm.cur;
-            R.nodes.assign(1, root);
-            R.evaluate(0);
-          }
-          for (int it = 0; it < iters; it++) {
-            const uint64_t sd = Search::mix64_host(S.seed);
-            pipe.step();
-            if (K == 1) R.iteration(0, sd);
-          }
-          pipe.drain();
-          runs[rep] = dump1(S, NC, EC);
-          if (K == 1) {  // match nodes by action path
-            const Dump& d = runs[0];
-            std::map<std::string, int> gpu;
-            for (int x = 0; x < d.n; x++) gpu[d.path[x]] = x;
-            std::vector<int> rpar(R.nodes.size()), ract(R.nodes.size());
-            for (size_t x = 0; x < R.nodes.size(); x++) { rpar[x] = R.nodes[x].parent; ract[x] = R.nodes[x].action; }
-            int mism = std::abs((int)R.nodes.size() - d.n), pm = 0;
-            double dv = 0, dm = 0;
-            for (size_t x = 0; x < R.nodes.size(); x++) {
-              auto itn = gpu.find(path_of(rpar, ract, (int)x));
-              if (itn == gpu.end()) { mism++; continue; }
-              dv = std::max(dv, (double)std::fabs(R.nodes[x].v - d.v[itn->second]));
-              dm = std::max(dm, (double)std::fabs(R.nodes[x].M - d.M[itn->second]) / R.nodes[x].M);
-              pm += R.nodes[x].npass != d.npass[itn->second];
-            }
-            const bool ok = mism == 0 && pm == 0 && dv < 2e-3 && dm < 2e-3;
-            all_ok &= ok;
-            printf("pipeline K=1 tree %d vs reference: %4d nodes, node mismatches %d, pass mismatches %d, max |dv| %.2e  %s\n",
-                   gsel, d.n, mism, pm, dv, ok ? "OK" : "MISMATCH");
+        Config C;
+        C.N = F;
+        Search S;
+        S.fake = true;
+        const int NC = 1 + sims + 2 * F, EC = NC * 218;
+        S.init(nullptr, 1, C, NC, EC, 777 + gsel);
+        if (mode == 2) S.enable_cache(12);  // small: entries are replaced while others read them
+        CK(cudaMemcpy(S.T.games, &gm, sizeof(GameHist), cudaMemcpyHostToDevice));
+        S.begin();
+        Flow flow;
+        flow.init(S, F, sync ? F : 8, sync);
+        if (sync) {
+          R.game = &gm;
+          R.C = C;
+          RNode root;
+          root.pos = gm.cur;
+          R.nodes.assign(1, root);
+          R.evaluate(0);
+          flow.run(sims);
+          for (int it = 0; it < sims / F; it++) R.iteration(0, Search::mix64_host(S.seed + it));
+        } else {
+          for (int rep = 0; rep < (mode == 2 ? 2 : 1); rep++) {  // cache: the same search again
+            if (rep) S.begin();
+            flow.run(sims);
           }
         }
-        if (K > 1) {  // same tree (by path) up to the float summation order of the backups
-          const Dump &a = runs[0], &b = runs[1];
-          std::map<std::string, int> bm;
-          for (int x = 0; x < b.n; x++) bm[b.path[x]] = x;
-          bool same = a.n == b.n;
-          for (int x = 0; x < a.n && same; x++) {
-            auto itn = bm.find(a.path[x]);
-            same = itn != bm.end() && a.npass[x] == b.npass[itn->second] &&
-                   std::fabs(a.v[x] - b.v[itn->second]) < 1e-4f &&
-                   std::fabs(a.M[x] - b.M[itn->second]) < 1e-3f * a.M[x];
+        const Dump d = dump1(S, NC, EC);
+        if (sync) {  // match nodes by action path
+          std::map<std::string, int> gpu;
+          for (int x = 0; x < d.n; x++) gpu[d.path[x]] = x;
+          std::vector<int> rpar(R.nodes.size()), ract(R.nodes.size());
+          for (size_t x = 0; x < R.nodes.size(); x++) { rpar[x] = R.nodes[x].parent; ract[x] = R.nodes[x].action; }
+          int mism = std::abs((int)R.nodes.size() - d.n), pm = 0;
+          double dv = 0, dm = 0;
+          for (size_t x = 0; x < R.nodes.size(); x++) {
+            auto itn = gpu.find(path_of(rpar, ract, (int)x));
+            if (itn == gpu.end()) { mism++; continue; }
+            dv = std::max(dv, (double)std::fabs(R.nodes[x].v - d.v[itn->second]));
+            dm = std::max(dm, (double)std::fabs(R.nodes[x].M - d.M[itn->second]) / R.nodes[x].M);
+            pm += R.nodes[x].npass != d.npass[itn->second];
           }
-          bool finite = true;
-          for (int x = 0; x < a.n; x++) finite &= std::isfinite(a.v[x]) && a.M[x] > 0.f;
-          const bool ok = same && finite && a.npass[0] == Cc * iters;
+          const bool ok = mism == 0 && pm == 0 && dv < 2e-3 && dm < 2e-3;
           all_ok &= ok;
-          printf("pipeline K=%d tree %d: %4d nodes, root passes %d of %d, deterministic %s, values finite %s  %s\n", K,
-                 gsel, a.n, a.npass[0], Cc * iters, same ? "yes" : "NO", finite ? "yes" : "NO", ok ? "OK" : "FAIL");
+          printf("flow sync tree %d vs reference: %4d nodes, node mismatches %d, pass mismatches %d, max |dv| %.2e  %s\n",
+                 gsel, d.n, mism, pm, dv, ok ? "OK" : "MISMATCH");
+        } else {
+          // passes: a node's particles either stopped at it (its expansion batch, duplicates and
+          // pending arrivals; terminal arrivals) or went on to a child
+          std::vector<long> below(d.n, 0);
+          for (int x = 1; x < d.n; x++) below[d.parent[x]] += d.npass[x];
+          int bad_pass = 0, bad_node = 0;
+          for (int x = 0; x < d.n; x++) {
+            if (below[x] > d.npass[x] || (x == 0 && below[x] != sims)) bad_pass++;
+            if (!std::isfinite(d.v[x]) || std::fabs(d.v[x]) > 1.f || d.M[x] < 1.f || d.S1[x] != 0.f || d.touched[x] ||
+                (!d.term[x] && d.nedge[x] == 0) || (x > 0 && d.npass[x] < 1))
+              bad_node++;
+          }
+          const bool ok = bad_pass == 0 && bad_node == 0 && d.npass[0] == sims && flow.ctl->inflight == 0 &&
+                          (mode != 2 || S.cache_hits() > 100);
+          all_ok &= ok;
+          printf("flow%s tree %d: %5d nodes, root passes %d of %d, %llu rounds, %llu cache hits, bad passes %d, bad nodes %d  %s\n",
+                 mode == 2 ? " + cache" : "", gsel, d.n, d.npass[0], sims, flow.rounds,
+                 mode == 2 ? S.cache_hits() : 0ull, bad_pass, bad_node, ok ? "OK" : "FAIL");
         }
       }
     }
@@ -532,19 +556,26 @@ int main() {
     GameHist gm = games[gsel];
     CK(cudaMemcpy(S.T.games, &gm, sizeof(GameHist), cudaMemcpyHostToDevice));
     S.begin();
-    for (int it = 0; it < iters; it++) S.iterate();
-    int* dc = dalloc<int>(3);
-    CK(cudaMemset(dc, 0, 12));
+    int* dc = dalloc<int>(6);
+    CK(cudaMemset(dc, 0, 24));
+    CK(cudaDeviceSynchronize());
+    for (int it = 0; it < iters; it++) {
+      S.iterate();
+      CK(cudaDeviceSynchronize());
+      check_obs_k<<<1, 32>>>(S.T, dc + 3, dc + 4, dc + 5);
+      CK(cudaDeviceSynchronize());
+    }
     check_history_k<<<dim3(cdiv(NC, 128), 1), 128>>>(S.T, dc, dc + 1, dc + 2);
-    int hc[3];
-    CK(cudaMemcpy(hc, dc, 12, cudaMemcpyDeviceToHost));
+    int hc[6];
+    CK(cudaMemcpy(hc, dc, 24, cudaMemcpyDeviceToHost));
     std::vector<int16_t> depth(NC);
     CK(cudaMemcpy(depth.data(), S.T.depth, NC * 2, cudaMemcpyDeviceToHost));
     const int maxd = *std::max_element(depth.begin(), depth.begin() + hc[1]);
-    const bool ok = hc[0] == 0;
+    const bool ok = hc[0] == 0 && hc[3] == 0 && hc[4] > iters;
     all_ok &= ok;
-    printf("deep tree %2d: repetition counts vs full walk: %d nodes (%d deeper than 8, max depth %d), %d mismatches  %s\n",
-           gsel, hc[1], hc[2], maxd, hc[0], ok ? "OK" : "MISMATCH");
+    printf("deep tree %2d: repetition counts vs full walk: %d nodes (%d deeper than 8, max depth %d), %d mismatches; "
+           "%d observations (%d with repetitions), %d mismatches  %s\n",
+           gsel, hc[1], hc[2], maxd, hc[0], hc[4], hc[5], hc[3], ok ? "OK" : "MISMATCH");
   }
   printf(all_ok ? "PMCTS PARITY OK\n" : "PMCTS PARITY FAILED\n");
   return all_ok ? 0 : 1;

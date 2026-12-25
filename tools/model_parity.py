@@ -166,10 +166,10 @@ def cmp(d):
     bad = [n for ec, eb, n in worst if ec > max(3 * eb, 2e-2) and ec > 1.5 * kind_max[kind(n)]]
     ok = not bad and rel(c_pol, f_pol) < max(3 * rel(b_pol, f_pol), 1e-2)
     pi = os.path.join(d, "c_pol_inf.bin")
-    if os.path.exists(pi):  # fused inference path (bf16 residual stream, cuda/fused.cuh)
+    if os.path.exists(pi):  # inference path (cuda/netk.cuh)
         i_pol = np.fromfile(pi, np.float32).reshape(B, NA)
         i_wdl = np.fromfile(os.path.join(d, "c_wdl_inf.bin"), np.float32).reshape(B, 3)
-        print(f"fused inference (bf16 residual) rel err vs f32: policy {rel(i_pol, f_pol):.2e}  wdl {rel(i_wdl, f_wdl):.2e}"
+        print(f"inference path rel err vs f32: policy {rel(i_pol, f_pol):.2e}  wdl {rel(i_wdl, f_wdl):.2e}"
               f"  (vs the fp32-residual CUDA path: policy {rel(i_pol, c_pol):.2e})")
         ok = ok and rel(i_pol, f_pol) < max(4 * rel(b_pol, f_pol), 3e-2) and rel(i_wdl, f_wdl) < max(4 * rel(b_wdl, f_wdl), 3e-2)
     print("MODEL PARITY OK" if ok else f"MODEL PARITY FAILED {bad[:10]}")

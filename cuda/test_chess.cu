@@ -4,6 +4,7 @@
 // Also runs perft on a few standard positions (host) as an independent move-generator check.
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <string>
 #include <vector>
 #include "chess.cuh"
@@ -60,6 +61,150 @@ __global__ void replay_kernel(int T, int B, const int16_t* acts, GameHist* games
   if (b < B) replay(b, T, B, acts, games[b], o);
 }
 
+// warp-parallel rules: play lab[i] from in[i] (one warp each), then the new position's legal moves
+__global__ void warp_rules_kernel(int N, const Pos* in, const int16_t* lab, Pos* out, int16_t* moves, int* cnt, uint8_t* flags) {
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+  if (i >= N) return;
+  WarpPos q;
+  warp_play(in[i], lab[i], lane, q);
+  warp_store(q, lane, out[i]);
+  const Boards b = warp_boards(q.c0, q.c1);
+  int16_t mv[58];
+  bool check;
+  const int m = warp_moves(b, q.castling, q.ep, lane, mv, &check);
+  int incl = m;
+  for (int o = 1; o < 32; o <<= 1) {
+    const int v = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += v;
+  }
+  for (int k = 0; k < m; k++)
+    if (incl - m + k < MAX_MOVES) moves[(size_t)i * MAX_MOVES + incl - m + k] = mv[k];
+  if (lane == 31) {
+    cnt[i] = incl;
+    flags[i] = (uint8_t)(check | insufficient_bb(b) << 1);
+  }
+}
+
+// compare them with the serial rules on random games and on random piece placements
+static bool check_warp_rules() {
+  std::vector<Pos> in;
+  std::vector<int16_t> lab;
+  uint64_t rng = 12345;
+  auto rnd = [&](int n) {
+    rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+    return (int)((rng >> 33) % n);
+  };
+  int16_t mv[MAX_MOVES];
+  for (int game = 0; game < 1500; game++) {
+    Pos p;
+    init_pos(p);
+    for (int ply = 0; ply < 250; ply++) {
+      const int n = legal_moves(p, mv);
+      if (n == 0) break;
+      in.push_back(p);
+      lab.push_back(mv[rnd(n)]);
+      play(p, lab.back());
+    }
+  }
+  const size_t ngame = in.size();
+  while (in.size() < ngame + 300000) {
+    Pos p;
+    init_pos(p);
+    for (int s = 0; s < 64; s++) p.board[s] = 0;
+    const bool home = rnd(3) == 0;  // kings and rooks at home: castling
+    if (home) {
+      p.board[32] = KING; p.board[39] = -KING;
+      p.board[0] = p.board[56] = ROOK; p.board[7] = p.board[63] = -ROOK;
+    } else {
+      p.board[rnd(64)] = KING;
+      int k;
+      do k = rnd(64); while (p.board[k]);
+      p.board[k] = -KING;
+    }
+    for (int k = rnd(24); k > 0; k--) {
+      const int sq = rnd(64), t = 1 + rnd(5), r = sq & 7;
+      if (p.board[sq] || (t == PAWN && (r == 0 || r == 7))) continue;
+      p.board[sq] = (int8_t)(rnd(2) ? t : -t);
+    }
+    p.castling = home ? (uint8_t)rnd(16) : 0;
+    p.color = (uint8_t)rnd(2);
+    p.halfmove = (int16_t)rnd(100);
+    p.step = (int16_t)rnd(500);
+    for (int f = 0; f < 8; f++)  // en passant wherever the pawns allow it
+      if (p.board[f * 8 + 4] == -PAWN && !p.board[f * 8 + 5] && !p.board[f * 8 + 6]) p.ep = (int8_t)(f * 8 + 5);
+    p.hash = zobrist(p);
+    Pos o = p;  // unreachable if the side that just moved is in check (its king could be captured)
+    flip_board(p.board, o.board);
+    if (in_check(o)) continue;
+    const int n = legal_moves(p, mv);
+    if (n == 0) continue;
+    // prefer double pushes now and then: the reply may capture en passant
+    int pick = mv[rnd(n)];
+    if (rnd(2))
+      for (int i = 0; i < n; i++) {
+        const Move m = decode(mv[i]);
+        if (p.board[m.from] == PAWN && m.to - m.from == 2) pick = mv[i];
+      }
+    in.push_back(p);
+    lab.push_back((int16_t)pick);
+  }
+  const int N = (int)in.size();
+  Pos *din, *dout;
+  int16_t *dlab, *dmv;
+  int* dn;
+  uint8_t* dfl;
+  CK(cudaMalloc(&din, N * sizeof(Pos)));
+  CK(cudaMalloc(&dout, N * sizeof(Pos)));
+  CK(cudaMalloc(&dlab, N * 2l));
+  CK(cudaMalloc(&dmv, (size_t)N * MAX_MOVES * 2));
+  CK(cudaMalloc(&dn, N * 4l));
+  CK(cudaMalloc(&dfl, N));
+  CK(cudaMemcpy(din, in.data(), N * sizeof(Pos), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(dlab, lab.data(), N * 2l, cudaMemcpyHostToDevice));
+  warp_rules_kernel<<<(N + 7) / 8, 256>>>(N, din, dlab, dout, dmv, dn, dfl);
+  CK(cudaGetLastError());
+  CK(cudaDeviceSynchronize());
+  std::vector<Pos> out(N);
+  std::vector<int16_t> gmv((size_t)N * MAX_MOVES);
+  std::vector<int> gn(N);
+  std::vector<uint8_t> fl(N);
+  CK(cudaMemcpy(out.data(), dout, N * sizeof(Pos), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(gmv.data(), dmv, gmv.size() * 2, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(gn.data(), dn, N * 4l, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(fl.data(), dfl, N, cudaMemcpyDeviceToHost));
+  for (void* q : {(void*)din, (void*)dout, (void*)dlab, (void*)dmv, (void*)dn, (void*)dfl}) CK(cudaFree(q));
+  long bad_pos = 0, bad_mv = 0, bad_fl = 0, checks = 0, eps = 0, castles = 0, promos = 0, mates = 0, insuf = 0;
+  for (int i = 0; i < N; i++) {
+    Pos p = in[i];
+    play(p, lab[i]);
+    const Pos& g = out[i];
+    bad_pos += memcmp(p.board, g.board, 64) != 0 || p.castling != g.castling || p.ep != g.ep || p.color != g.color ||
+               p.halfmove != g.halfmove || p.step != g.step || p.hash != g.hash;
+    const int n = legal_moves(p, mv);
+    const bool bm = n != gn[i] || memcmp(mv, &gmv[(size_t)i * MAX_MOVES], n * 2) != 0;
+    if (bm && bad_mv < 3) {
+      printf("  mismatch at %d: serial %d moves, warp %d, ep %d castling %d, board", i, n, gn[i], p.ep, p.castling);
+      for (int s = 0; s < 64; s++) printf(" %d", p.board[s]);
+      printf("\n");
+    }
+    bad_mv += bm;
+    const bool c = in_check(p), im = insufficient_material(p);
+    bad_fl += (c | im << 1) != fl[i];
+    checks += c; mates += c && n == 0; insuf += im;
+    for (int k = 0; k < n; k++) {
+      const Move m = decode(mv[k]);
+      eps += p.board[m.from] == PAWN && m.to == p.ep;
+      castles += p.board[m.from] == KING && (m.to - m.from == 16 || m.from - m.to == 16);
+      promos += m.under >= 0;
+    }
+  }
+  const bool ok = !bad_pos && !bad_mv && !bad_fl && eps > 100 && castles > 100 && mates > 100;
+  printf("warp rules: %zu game + %zu random positions (%ld in check, %ld mates, %ld insufficient, %ld ep, %ld castling, "
+         "%ld underpromotion moves): bad positions %ld, move lists %ld, flags %ld %s\n",
+         ngame, N - ngame, checks, mates, insuf, eps, castles, promos, bad_pos, bad_mv, bad_fl, ok ? "ok" : "MISMATCH");
+  return ok;
+}
+
 static uint64_t perft(const Pos& p, int depth) {
   int16_t mv[MAX_MOVES];
   const int n = legal_moves(p, mv);
@@ -74,6 +219,8 @@ static uint64_t perft(const Pos& p, int depth) {
 }
 
 int main(int argc, char** argv) {
+  std::future<bool> warp_ok;  // runs beside the host checks
+  if (argc < 2) warp_ok = std::async(std::launch::async, check_warp_rules);
   // perft from the start position (PGX semantics are standard chess legality)
   {
     Pos p;
@@ -115,7 +262,7 @@ int main(int argc, char** argv) {
     printf("UCI round trip: %ld moves %s\n", checked, ok ? "ok" : "MISMATCH");
     if (!ok) return 1;
   }
-  if (argc < 2) return 0;
+  if (argc < 2) return warp_ok.get() ? 0 : 1;
   const std::string dir = argv[1];
   if (dir == "--uci-dump") {  // random games: "<moves>|<legal moves>" per position, for tools/uci_check.py
     uint64_t rng = 99;

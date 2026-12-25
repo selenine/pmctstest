@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
 
   model::Model net;
   net.init(st, true);
+  model::infer_init(net);
   long samples_offset = 0;
   if (!a.resume.empty()) {
     if (!net.load(a.resume.c_str(), true)) { fprintf(stderr, "cannot resume from %s\n", a.resume.c_str()); return 1; }
@@ -193,7 +194,7 @@ int main(int argc, char** argv) {
   const int G = a.games;
   const int NC = 1 + cfg.N * (cfg.M + 1), EC = NC * 218;  // a tree never holds more than N*(M+1) nodes
   pmcts::Search search;
-  search.init(&net, G, cfg, NC, EC, a.seed * 7919 + 13);
+  search.init(&net, G, cfg, NC, EC, a.seed * 7919 + 13, 512);
   if (a.full_prob <= 0.f || a.full_prob > 1.f || a.cheap_iters < 1 || a.cheap_iters > cfg.M) usage();
   search.set_budget(cfg.N * cfg.M, cfg.N * a.cheap_iters, a.full_prob);
   search.enable_cache(a.nncache);

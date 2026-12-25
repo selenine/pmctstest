@@ -8,7 +8,7 @@
 //              qhat = min-max normalised completed Q (unvisited edges take v_mix).
 //   dedup    per tree: particles with the same leaf merge into one unique leaf with a count;
 //            each new leaf gets a node.
-//   expand   one thread per new node: play the move, terminal test (PGX rules incl. repetition
+//   expand   one warp per new node: play the move, terminal test (PGX rules incl. repetition
 //            against the path and the game history), legal moves, compact observation.
 //   forward  batched network evaluation of all new non-terminal nodes; priors -> log-softmax over
 //            the node's legal moves, value = P(W) - P(L). New nodes start with v = value, M = 1.
@@ -26,7 +26,8 @@
 // (npass). A move's budget is N*M particles through the root, the same as M fresh iterations; after
 // a move the chosen child's subtree becomes the new tree with all its statistics, and only the
 // missing particles are searched (KataGo-style visit cap). Re-rooting is a GPU compaction (mark the
-// subtree, per-tree prefix sums, scatter into a second buffer set, swap). Self-play runs the G trees
+// subtree, prefix sums, scatter): in place through a few scratch trees in self-play, where only the
+// trees that moved are touched; into a second buffer set for the engine's one big tree. Self-play runs the G trees
 // asynchronously: each step does one iteration on every tree; a tree that has reached its budget
 // first plays its move, re-roots and goes on, so the evaluation batch stays full.
 #pragma once
@@ -37,7 +38,7 @@
 #include <cub/block/block_scan.cuh>
 #include "chess.cuh"
 #include "common.cuh"
-#include "fused.cuh"
+#include "netk.cuh"
 
 namespace pmcts {
 using namespace chess;
@@ -94,7 +95,7 @@ struct Trees {
   int16_t* pedge;  // [P * MAXD] (edge index within the node)
   float* pratio;   // [P * MAXD]
   int* plen;       // [P]
-  int* pkind;      // [P]: 0 new edge, 1 terminal node, 2 invalid, 3 pending leaf (cohort pipeline)
+  int* pkind;      // [P]: 0 new edge, 1 terminal node, 2 invalid, 3 pending leaf (Flow), -1 free slot (Flow)
   float* ppi;      // [P]: pi_i(a_T) of the last step
   // unique leaves [P]
   int* uq_part;
@@ -105,16 +106,24 @@ struct Trees {
   int* ev_node;
   ObsC* ev_obs;
   uint64_t* ev_key; // [slots] cache key of the evaluated observation
-  // cohort pipeline (engine): new leaves go to a ring of qcap slots (power of two) at *qtail
-  unsigned long long* qtail;  // null: slots from counters[1] (synchronous iterations)
-  int qcap;
+  // Flow (engine, G = 1): a particle array index is a slot that is refilled as soon as its particle
+  // is backed up; fslot != null switches select_k / expand_k to it
+  int* fslot;                 // [P] free slots of this round, ascending
+  int* nsel;                  // [0] free slots, [1] particles to start in this round
+  long long* started;         // particles started so far
+  int* pleaf;                 // [P] leaf node of the particle in flight
+  uint8_t* evdone;            // [P] the slot's evaluation has landed
+  int* evq;                   // ring [qmask + 1] of slots with a leaf to evaluate (-1: empty)
+  unsigned long long* qtail;  // leaves queued so far
+  int qmask;
+  uint64_t* rseed;            // selection seed counter
   float fake_sharp;           // tests: logit scale of the stand-in evaluator (1 = the reference's)
   unsigned long long* trav;   // if set: += nodes traversed by the particles (selection visits)
   int* counters;   // [0] uniques, [1] evals, [2] touched count, [3] moves played (self-play step)
   // NN cache: direct-mapped, keyed by a 64-bit hash of the exact network input (ObsC), entries of
   // older weights versions are misses. cache_mask < 0: disabled.
   long cache_mask;
-  uint32_t cache_version, cache_stamp;
+  uint32_t cache_version;
   uint64_t* ckey;
   uint32_t *cver, *ctag;
   float* cval;
@@ -379,11 +388,13 @@ __device__ void init_node_stats(const Trees& T, long gi) {
   T.touched[gi] = 0;
 }
 
+// NN-cache key of an observation: words are hashed independently, so a warp can share the work
+HD uint64_t obs_key_word(uint64_t w, int i) { return mix64(w ^ 0x9e3779b97f4a7c15ull * (i + 1)); }
 HD uint64_t obs_key(const ObsC& o) {
   const uint64_t* w = (const uint64_t*)&o;
-  uint64_t h = 0x84222325cbf29ce4ull;
-  for (int i = 0; i < (int)(sizeof(ObsC) / 8); i++) h = mix64(h ^ (w[i] + 0x9e3779b97f4a7c15ull * (i + 1)));
-  return h;
+  uint64_t h = 0;
+  for (int i = 0; i < (int)(sizeof(ObsC) / 8); i++) h ^= obs_key_word(w[i], i);
+  return mix64(h);
 }
 
 // cache hit: fill the node's priors and value from the cache
@@ -396,6 +407,8 @@ __device__ bool cache_lookup(const Trees& T, long nb, long eb, int node, uint64_
   const float* lp = T.clp + i * CACHE_MOVES;
   for (int e = 0; e < n; e++) T.elogp[eb + e0 + e] = lp[e];
   T.vraw[nb + node] = T.v[nb + node] = T.cval[i];
+  __threadfence();
+  if (*(volatile uint64_t*)&T.ckey[i] != key) return false;  // being replaced
   atomicAdd(T.cache_hits, 1ull);
   return true;
 }
@@ -455,8 +468,19 @@ __global__ void root_init_list_k(Trees T, const int* list, const int* count, int
 // ------------------------------------------------------------------ iteration kernels
 
 __global__ void select_k(Trees T, Config C, uint64_t seed) {
-  const int pidx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+  int pidx = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
   if (pidx >= T.P) return;
+  if (T.fslot) {  // Flow: refill the free slots
+    const int i = pidx;
+    if (i >= T.nsel[0]) return;
+    pidx = T.fslot[i];
+    if (i >= T.nsel[1]) {
+      if (lane == 0) T.pkind[pidx] = -1;
+      return;
+    }
+    seed = mix64(*T.rseed + 0x9e3779b97f4a7c15ull);
+  }
   const int g = pidx / C.N;
   const long nb = (long)g * T.NC, eb = (long)g * T.EC;
   int node = 0, d = 0, kind = 2, visits = 0;
@@ -510,7 +534,7 @@ __global__ void select_k(Trees T, Config C, uint64_t seed) {
     d++;
     const int ch = T.echild[eb + T.edge0[nb + node] + be];
     if (ch < 0) { kind = 0; pil = __expf(logpi); break; }
-    if (T.Mm[nb + ch] == 0.f) {  // pending: expanded by an earlier cohort, evaluation in flight
+    if (T.Mm[nb + ch] == 0.f) {  // pending: expanded in an earlier round, evaluation in flight
       if (lane == 0) atomicAdd(&T.npass[nb + ch], 1);
       visits++;
       kind = 3;
@@ -566,7 +590,6 @@ __global__ void dedup_k(Trees T, Config C) {
     T.echild[eb + e] = newnode;
     T.parent[nb + newnode] = pnode;
     T.depth[nb + newnode] = T.depth[nb + pnode] + 1;
-    T.pos[nb + newnode] = T.pos[nb + pnode];
     T.nedge[nb + newnode] = 0;
     T.term[nb + newnode] = 0;
     T.npass[nb + newnode] = count;
@@ -577,11 +600,22 @@ __global__ void dedup_k(Trees T, Config C) {
   T.uq_node[u] = newnode;
 }
 
-// one thread per unique leaf: create the new node's position, terminal test, edges, observation
-// one warp per unique leaf: create the new node's position, terminal test, edges, observation.
-// The serial parts run in lockstep on all lanes (uniform control flow, broadcast loads); legal move
-// generation is split over the lanes (lane l: squares 2l, 2l+1; stitched in square order with a
-// warp prefix sum, castling last: legal_moves' order exactly).
+// byte reversal
+__device__ __forceinline__ uint32_t bswap32(uint32_t x) {
+  uint32_t r;
+  asm("prmt.b32 %0, %1, 0, 0x0123;" : "=r"(r) : "r"(x));
+  return r;
+}
+
+// a file of a board seen from the other side (flip_board on 8 squares)
+__device__ __forceinline__ uint64_t flip_file(uint64_t w) {
+  const uint64_t r = (uint64_t)bswap32((uint32_t)w) << 32 | bswap32((uint32_t)(w >> 32));
+  const uint64_t n = ~r, m = 0x7f7f7f7f7f7f7f7full;  // -x = ~x + 1 in every byte
+  return ((n & m) + 0x0101010101010101ull) ^ (n & ~m);
+}
+
+// one warp per unique leaf: the new node's position, legal moves, terminal test, edges, observation,
+// NN-cache lookup. Must agree with the serial rules / history_counts / node_obs (test_pmcts).
 __global__ void expand_k(Trees T) {
   const int u = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
   if (u >= T.counters[0]) return;
@@ -592,20 +626,14 @@ __global__ void expand_k(Trees T) {
   const long nb = (long)g * T.NC, eb = (long)g * T.EC;
   const int pnode = T.parent[nb + node];
   const int e = T.edge0[nb + pnode] + T.pedge[(long)pidx * MAXD + T.plen[pidx] - 1];
-  Pos p = T.pos[nb + node];
-  play(p, T.eact[eb + e]);
-  if (lane == 0) {
-    T.pos[nb + node] = p;
-    init_node_stats(T, nb + node);
-  }
-  // legal moves, per lane
-  int8_t b[64];
-  for (int s = 0; s < 64; s++) b[s] = p.board[s];
-  const int ksq = king_square(b);
+  WarpPos p;
+  warp_play(T.pos[nb + pnode], T.eact[eb + e], lane, p);
+  warp_store(p, lane, T.pos[nb + node]);
+  if (lane == 0) init_node_stats(T, nb + node);
+  const Boards bb = warp_boards(p.c0, p.c1);
   int16_t mv[58];  // two squares: at most 2 * 27, + castling
-  int m = gen_square(p, b, ksq, 2 * lane, mv, false);
-  m += gen_square(p, b, ksq, 2 * lane + 1, mv + m, false);
-  if (lane == 31) m += gen_castling(p, b, mv + m);
+  bool check;
+  const int m = warp_moves(bb, p.castling, p.ep, lane, mv, &check);
   int incl = m;
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1) {
@@ -614,13 +642,68 @@ __global__ void expand_k(Trees T) {
   }
   const int n = __shfl_sync(0xffffffffu, incl, 31), off = incl - m;
   __syncwarp();  // the node's position is visible to all lanes
+
+  // the 8 newest positions: hashes hs, and the boards of this lane's observation words (lane l: file
+  // l & 7 of history slots l / 8 and l / 8 + 4); then occurrences cnt of hs in the whole game
+  const GameHist& gh = T.games[g];
+  const int dnode = T.depth[nb + node];
   uint64_t hs[8];
   int cnt[8];
-  history_counts(T, g, node, hs, cnt);
-  bool mate;
-  const bool term = is_terminal_n(p, cnt[0] - 1, n, &mate);
+  const int8_t *b0 = nullptr, *b1 = nullptr;
+  long W = 1;  // plies back from the node that can hold a repetition of hs[0..7]
+  int x = node, n8 = 0;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const int8_t* src = nullptr;
+    hs[i] = 0;
+    if (i <= dnode) {
+      const Pos& q = T.pos[nb + x];
+      src = q.board;
+      hs[i] = i == 0 ? p.hash : q.hash;
+      W = max(W, (long)i + (i == 0 ? p.halfmove : q.halfmove) + 1);
+      if (x != 0) x = T.parent[nb + x];
+      n8 = i + 1;
+    } else {
+      const int ply = gh.cur.step - (i - dnode);
+      if (ply >= gh.hist_start) {
+        src = gh.ring[ply & 7];
+        hs[i] = gh.hashes[ply];
+        W = LONG_MAX;  // halfmove clocks of the game history are not kept: scan all of it
+        n8 = i + 1;
+      }
+    }
+    if (i == lane >> 3) b0 = src;
+    if (i == (lane >> 3) + 4) b1 = src;
+  }
+#pragma unroll
+  for (int a = 0; a < 8; a++) {
+    cnt[a] = 0;
+#pragma unroll
+    for (int b = 0; b < 8; b++) cnt[a] += b < n8 && hs[b] == hs[a];
+  }
+  int k = n8;
+  if (n8 == 8 && dnode >= 8)
+    for (; k <= dnode && k < W; k++) {
+      const uint64_t h = T.pos[nb + x].hash;
+#pragma unroll
+      for (int a = 0; a < 8; a++) cnt[a] += h == hs[a];
+      if (x != 0) x = T.parent[nb + x];
+    }
+  if (k > dnode || dnode < 8) {  // the game before the root, minus the entries already among the 8 newest
+    const int skip = max(0, n8 - 1 - dnode);
+    const long lo = W == LONG_MAX ? gh.hist_start : max((long)gh.hist_start, (long)gh.cur.step - (W - dnode - 1));
+    const long hi = gh.cur.step - skip;
+    for (long t = lo; t < hi; t += 32) {
+      const bool in = t + lane < hi;
+      const uint64_t h = in ? gh.hashes[t + lane] : 0;
+#pragma unroll
+      for (int a = 0; a < 8; a++) cnt[a] += __popc(__ballot_sync(0xffffffffu, in && h == hs[a]));
+    }
+  }
+
+  const bool term = n == 0 || p.halfmove >= 100 || insufficient_bb(bb) || cnt[0] >= 3 || p.step >= MAX_STEPS;
   if (lane == 0) {
-    T.reward[nb + node] = mate ? 1.f : 0.f;
+    T.reward[nb + node] = n == 0 && check ? 1.f : 0.f;
     T.Mm[nb + node] = 1.f;
   }
   if (term) {
@@ -643,60 +726,105 @@ __global__ void expand_k(Trees T) {
     }
     return;
   }
-  for (int i = 0; i < m; i++) {
-    const long ei = eb + e0 + off + i;
-    T.eact[ei] = mv[i];
-    T.echild[ei] = -1;
-    T.elogp[ei] = 0.f;
+  for (int i = 0; i < m; i++) T.eact[eb + e0 + off + i] = mv[i];
+  for (int i = lane; i < n; i += 32) {
+    T.echild[eb + e0 + i] = -1;
+    T.elogp[eb + e0 + i] = 0.f;
   }
   if (lane == 0) {
     T.edge0[nb + node] = e0;
     T.nedge[nb + node] = (int16_t)n;
   }
-  ObsC o;
-  node_obs(T, g, node, o, hs, cnt);
-  const uint64_t key = obs_key(o);
-  __syncwarp();  // edges written before the cache copies priors into them
-  bool hit = false;
-  if (lane == 0) hit = cache_lookup(T, nb, eb, node, key);
-  if (__shfl_sync(0xffffffffu, hit, 0)) return;
-  int slot = 0;
+
+  // observation (ObsC as 64-bit words: 64 of boards, then the scalars) and its cache key
+  static_assert(offsetof(ObsC, rep1) == 512 && offsetof(ObsC, castling) == 513 && offsetof(ObsC, color) == 514 &&
+                    offsetof(ObsC, ep) == 515 && offsetof(ObsC, halfmove) == 516 && offsetof(ObsC, step) == 518 &&
+                    sizeof(ObsC) == 528, "ObsC layout");
+  uint64_t w0 = b0 ? ((const uint64_t*)b0)[lane & 7] : 0, w1 = b1 ? ((const uint64_t*)b1)[lane & 7] : 0, w2 = 0;
+  if (lane >> 3 & 1) { w0 = flip_file(w0); w1 = flip_file(w1); }
   if (lane == 0) {
-    T.Mm[nb + node] = 0.f;  // pending until write_priors_k
-    slot = atomicAdd(&T.counters[1], 1);
-    if (T.qtail) slot = (int)(atomicAdd(T.qtail, 1ull) & (unsigned long long)(T.qcap - 1));
+    uint32_t rep1 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++) rep1 |= (uint32_t)(hs[i] != 0 && cnt[i] > 1) << i;
+    w2 = (uint64_t)(uint16_t)p.step << 48 | (uint64_t)(uint16_t)p.halfmove << 32 |
+         (rep1 | (uint32_t)(uint8_t)p.castling << 8 | (uint32_t)(uint8_t)p.color << 16 | (uint32_t)(uint8_t)p.ep << 24);
+  }
+  uint64_t key = obs_key_word(w0, lane) ^ obs_key_word(w1, lane + 32);
+  if (lane < 2) key ^= obs_key_word(w2, 64 + lane);
+  key = mix64(warp_xor64(key));
+
+  if (T.cache_mask >= 0) {  // cache_lookup by a warp
+    const long i = (long)(key & (uint64_t)T.cache_mask);
+    bool hit = false;
+    if (lane == 0) hit = *(volatile uint64_t*)&T.ckey[i] == key && T.cver[i] == T.cache_version && T.cn[i] == n;
+    if (__shfl_sync(0xffffffffu, hit, 0)) {
+      const float* lp = T.clp + i * CACHE_MOVES;
+      for (int j = lane; j < n; j += 32) T.elogp[eb + e0 + j] = lp[j];
+      const float cv = T.cval[i];
+      __threadfence();
+      __syncwarp();
+      if (lane == 0) {
+        hit = *(volatile uint64_t*)&T.ckey[i] == key;  // else: being replaced
+        if (hit) {
+          T.vraw[nb + node] = T.v[nb + node] = cv;
+          atomicAdd(T.cache_hits, 1ull);
+        }
+      }
+      if (__shfl_sync(0xffffffffu, hit, 0)) return;
+    }
+  }
+  int slot = pidx;
+  if (lane == 0) {
+    T.Mm[nb + node] = 0.f;  // pending until evaluated
+    if (!T.fslot) slot = atomicAdd(&T.counters[1], 1);
     T.ev_tree[slot] = g;
     T.ev_node[slot] = node;
     T.ev_key[slot] = key;
   }
   slot = __shfl_sync(0xffffffffu, slot, 0);
-  static_assert(sizeof(ObsC) % 4 == 0, "ObsC words");
-  const uint32_t* src = (const uint32_t*)&o;
-  uint32_t* dst = (uint32_t*)&T.ev_obs[slot];
-  for (int w = lane; w < (int)(sizeof(ObsC) / 4); w += 32) dst[w] = src[w];
+  uint64_t* dst = (uint64_t*)&T.ev_obs[slot];
+  dst[lane] = w0;
+  dst[lane + 32] = w1;
+  if (lane < 2) dst[64 + lane] = w2;
+  if (T.fslot) {  // hand the leaf to the evaluation workers
+    __threadfence();
+    __syncwarp();
+    if (lane == 0) *(volatile int*)&T.evq[(int)atomicAdd(T.qtail, 1ull) & T.qmask] = slot;
+  }
 }
 
-// claim cache entry i for this evaluation round (first writer of the round wins)
+// NN-cache insertion. Evaluations of different forwards, and lookups by expand_k, may run at the same
+// time (engine), so an entry is written under a lock (skipped if busy) with its key cleared, and a
+// lookup checks the key again after copying.
 __device__ __forceinline__ bool cache_claim(const Trees& T, long i) {
-  return atomicExch(&T.ctag[i], T.cache_stamp) != T.cache_stamp;
+  if (T.cache_mask < 0 || atomicCAS(&T.ctag[i], 0xffffffffu, 0u) != 0xffffffffu) return false;
+  *(volatile uint64_t*)&T.ckey[i] = 0;
+  __threadfence();
+  return true;
+}
+__device__ __forceinline__ void cache_commit(const Trees& T, long i, uint64_t key, int n, float val) {
+  T.cver[i] = T.cache_version;
+  T.cn[i] = (int16_t)n;
+  T.cval[i] = val;
+  __threadfence();
+  *(volatile uint64_t*)&T.ckey[i] = key;
+  __threadfence();
+  atomicExch(&T.ctag[i], 0xffffffffu);
 }
 
-// one warp per evaluated node: log-softmax of the policy logits over the node's legal moves
-// pol / wdl rows 0 .. count of a chunk of evaluation slots starting at slot0
-__global__ void write_priors_k(Trees T, const float* __restrict__ pol, const float* __restrict__ wdl, int count,
-                               int slot0) {
+// one warp per evaluated node: log-softmax of the policy logits over the node's legal moves, value.
+// xf: final VAL (even) / POL (odd) rows of a chunk of evaluation slots starting at slot0
+__global__ void write_priors_k(Trees T, const model::HeadW H, const float* __restrict__ xf, int count, int slot0) {
   const int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
-  if (row >= (count < 0 ? T.counters[1] : count)) return;  // count < 0: this round's evaluations
-  const int slot = T.qtail ? (slot0 + row) & (T.qcap - 1) : slot0 + row;
+  if (row >= count) return;
+  const int slot = slot0 + row;
   const int g = T.ev_tree[slot], node = T.ev_node[slot];
   const long nb = (long)g * T.NC, eb = (long)g * T.EC;
   const int n = T.nedge[nb + node], e0 = T.edge0[nb + node];
-  const float* lg = pol + (long)row * model::NA;
   float x[LE], mx = -INFINITY;
-#pragma unroll
   for (int k = 0; k < LE; k++) {
-    const int e = lane + 32 * k;
-    x[k] = e < n ? lg[T.eact[eb + e0 + e]] : -INFINITY;
+    x[k] = -INFINITY;
+    if (32 * k < n) x[k] = model::move_logits(H, xf + (2l * row + 1) * model::D, T.eact + eb + e0, n, 32 * k, lane);
     mx = fmaxf(mx, x[k]);
   }
   mx = wmax(mx);
@@ -704,10 +832,11 @@ __global__ void write_priors_k(Trees T, const float* __restrict__ pol, const flo
 #pragma unroll
   for (int k = 0; k < LE; k++) s += lane + 32 * k < n ? __expf(x[k] - mx) : 0.f;
   const float lse = mx + __logf(wsum(s));
+  const float val = model::value_head(H, xf + 2l * row * model::D, lane);
   const uint64_t key = T.ev_key[slot];
   const long ci = (long)(key & (uint64_t)T.cache_mask);
   bool ins = false;
-  if (T.cache_mask >= 0 && lane == 0) ins = cache_claim(T, ci);
+  if (lane == 0) ins = cache_claim(T, ci);
   ins = __shfl_sync(0xffffffffu, ins, 0);
 #pragma unroll
   for (int k = 0; k < LE; k++) {
@@ -717,28 +846,17 @@ __global__ void write_priors_k(Trees T, const float* __restrict__ pol, const flo
       if (ins) T.clp[ci * CACHE_MOVES + e] = x[k] - lse;
     }
   }
+  __syncwarp();
   if (lane == 0) {
-    const float* w = wdl + (long)row * 3;
-    const float m3 = fmaxf(w[0], fmaxf(w[1], w[2]));
-    const float a = __expf(w[0] - m3), b = __expf(w[1] - m3), c = __expf(w[2] - m3);
-    const float val = (a - c) / (a + b + c);
     T.vraw[nb + node] = val;
     T.v[nb + node] = val;
     T.Mm[nb + node] = 1.f;
-    if (ins) {
-      T.ckey[ci] = key;
-      T.cver[ci] = T.cache_version;
-      T.cn[ci] = (int16_t)n;
-      T.cval[ci] = val;
-    }
+    if (ins) cache_commit(T, ci, key, n, val);
   }
 }
 
-__global__ void fake_priors_k(Trees T, int count, int slot0 = 0) {  // count < 0: this round's evaluations
-  const int row = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= (count < 0 ? T.counters[1] : count)) return;
-  const int slot = T.qtail ? (slot0 + row) & (T.qcap - 1) : slot0 + row;
-  const int g = T.ev_tree[slot], node = T.ev_node[slot];
+// deterministic stand-in evaluation of a node (search tests): priors and value
+__device__ void fake_eval(const Trees& T, int g, int node, uint64_t key) {
   const long nb = (long)g * T.NC, eb = (long)g * T.EC;
   const int n = T.nedge[nb + node], e0 = T.edge0[nb + node];
   const uint64_t h = T.pos[nb + node].hash;
@@ -750,16 +868,16 @@ __global__ void fake_priors_k(Trees T, int count, int slot0 = 0) {  // count < 0
   const float lse = mx + logf(s);
   for (int e = 0; e < n; e++) T.elogp[eb + e0 + e] = k * fake_logit(h, T.eact[eb + e0 + e]) - lse;
   T.vraw[nb + node] = T.v[nb + node] = fake_value(h);
-  T.Mm[nb + node] = 1.f;
-  if (T.cache_mask < 0) return;
-  const uint64_t key = T.ev_key[slot];
   const long ci = (long)(key & (uint64_t)T.cache_mask);
   if (!cache_claim(T, ci)) return;
   for (int e = 0; e < n; e++) T.clp[ci * CACHE_MOVES + e] = T.elogp[eb + e0 + e];
-  T.ckey[ci] = key;
-  T.cver[ci] = T.cache_version;
-  T.cn[ci] = (int16_t)n;
-  T.cval[ci] = T.v[nb + node];
+  cache_commit(T, ci, key, n, T.v[nb + node]);
+}
+__global__ void fake_priors_k(Trees T, int count) {
+  const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+  if (slot >= count) return;
+  fake_eval(T, T.ev_tree[slot], T.ev_node[slot], T.ev_key[slot]);
+  T.Mm[(long)T.ev_tree[slot] * T.NC + T.ev_node[slot]] = 1.f;
 }
 
 __device__ __forceinline__ void touch(const Trees& T, long gi) {
@@ -780,7 +898,7 @@ __global__ void backup_k(Trees T, Config C) {
   const long pb = (long)pidx * MAXD;
   float w, nu;
   int t;
-  if (kind == 0 || kind == 3) {  // new leaf, or a leaf expanded by an earlier cohort (now evaluated)
+  if (kind == 0 || kind == 3) {  // new leaf, or a leaf that was pending (now evaluated)
     const int nodeT = T.pnode[pb + d - 1];
     const int e = T.pedge[pb + d - 1];
     const int child = T.echild[eb + T.edge0[nb + nodeT] + e];
@@ -830,17 +948,18 @@ __global__ void backup_k(Trees T, Config C) {
 }
 
 __global__ void finalize_k(Trees T) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= T.counters[2]) return;
-  const long gi = T.touch_list[i];
-  const float s1 = T.S1[gi], s2 = T.S2[gi], s3 = T.S3[gi];
-  if (s1 > 0.f && s3 > 0.f) {
-    const float nu = s2 / s1, ess = s1 * s1 / s3, m = T.Mm[gi];
-    T.v[gi] += (nu - T.v[gi]) * ess / (m + ess);
-    T.Mm[gi] = m + ess;
+  const int n = T.counters[2];
+  for (long i = (long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long)gridDim.x * blockDim.x) {
+    const long gi = T.touch_list[i];
+    const float s1 = T.S1[gi], s2 = T.S2[gi], s3 = T.S3[gi];
+    if (s1 > 0.f && s3 > 0.f) {
+      const float nu = s2 / s1, ess = s1 * s1 / s3, m = T.Mm[gi];
+      T.v[gi] += (nu - T.v[gi]) * ess / (m + ess);
+      T.Mm[gi] = m + ess;
+    }
+    T.S1[gi] = T.S2[gi] = T.S3[gi] = 0.f;
+    T.touched[gi] = 0;
   }
-  T.S1[gi] = T.S2[gi] = T.S3[gi] = 0.f;
-  T.touched[gi] = 0;
 }
 
 // ------------------------------------------------------------------ re-rooting (tree reuse)
@@ -927,6 +1046,103 @@ __global__ void scatter_k(Trees T, NodeBufs A, const int* __restrict__ newroot, 
     const int c = T.echild[eb + e0 + e];
     A.echild[eb + f0 + e] = c >= 0 ? newidx[nb + c] : -1;
   }
+}
+
+// The same for many small trees of which only a few move (self-play), in place: block b re-roots the
+// trees list[b], list[b + rows], .. (newroot > 0) through its scratch row A[b], so the cost is that of the
+// trees that move, not of all trees. idx, off: [rows * NC]
+__global__ void reroot_list_k(Trees T, NodeBufs A, const int* __restrict__ newroot, const int* __restrict__ list,
+                              const int* __restrict__ count, int* __restrict__ idx, int* __restrict__ off) {
+  constexpr int BT = 256;
+  using BS = cub::BlockScan<int, BT>;
+  __shared__ typename BS::TempStorage tmp;
+  __shared__ int carry_n, carry_e;
+  const int t = threadIdx.x, moving = *count;
+  const long ab = (long)blockIdx.x * T.NC, ae = (long)blockIdx.x * T.EC;
+  for (int li = blockIdx.x; li < moving; li += gridDim.x) {
+    const int g = list[li], r = newroot[g];
+    const long nb = (long)g * T.NC, eb = (long)g * T.EC;
+    const int n = min(T.nnodes[g], T.NC), dr = T.depth[nb + r];
+    if (t == 0) carry_n = carry_e = 0;
+    __syncthreads();
+    for (int base = 0; base < n; base += BT) {  // mark the subtree of r; new node ids and edge offsets
+      const int x = base + t;
+      int k = 0;
+      if (x < n) {
+        int y = x, dy = T.depth[nb + x];
+        while (dy > dr) { y = T.parent[nb + y]; dy--; }
+        k = y == r;
+      }
+      const int ne = k ? (int)T.nedge[nb + x] : 0;
+      int pn, pe, tn, te;
+      BS(tmp).ExclusiveSum(k, pn, tn);
+      __syncthreads();
+      BS(tmp).ExclusiveSum(ne, pe, te);
+      if (x < n) {
+        idx[ab + x] = k ? carry_n + pn : -1;
+        off[ab + x] = carry_e + pe;
+      }
+      __syncthreads();
+      if (t == 0) { carry_n += tn; carry_e += te; }
+      __syncthreads();
+    }
+    for (int x = t; x < n; x += BT) {  // survivors -> scratch
+      const int nx = idx[ab + x];
+      if (nx < 0) continue;
+      const long i = nb + x, j = ab + nx;
+      A.parent[j] = x == r ? -1 : idx[ab + T.parent[i]];
+      A.depth[j] = (int16_t)(T.depth[i] - dr);
+      A.term[j] = T.term[i];
+      A.reward[j] = T.reward[i];
+      A.v[j] = T.v[i];
+      A.Mm[j] = T.Mm[i];
+      A.vraw[j] = T.vraw[i];
+      A.npass[j] = T.npass[i];
+      A.pos[j] = T.pos[i];
+      const int ne = T.nedge[i], e0 = T.edge0[i], f0 = off[ab + x];
+      A.nedge[j] = (int16_t)ne;
+      A.edge0[j] = f0;
+      for (int e = 0; e < ne; e++) {
+        A.eact[ae + f0 + e] = T.eact[eb + e0 + e];
+        A.elogp[ae + f0 + e] = T.elogp[eb + e0 + e];
+        const int c = T.echild[eb + e0 + e];
+        A.echild[ae + f0 + e] = c >= 0 ? idx[ab + c] : -1;
+      }
+    }
+    __syncthreads();
+    const int nn = carry_n, nne = carry_e;
+    for (int x = t; x < nn; x += BT) {  // and back
+      const long i = nb + x, j = ab + x;
+      T.parent[i] = A.parent[j];
+      T.edge0[i] = A.edge0[j];
+      T.nedge[i] = A.nedge[j];
+      T.depth[i] = A.depth[j];
+      T.term[i] = A.term[j];
+      T.reward[i] = A.reward[j];
+      T.v[i] = A.v[j];
+      T.Mm[i] = A.Mm[j];
+      T.vraw[i] = A.vraw[j];
+      T.npass[i] = A.npass[j];
+      T.pos[i] = A.pos[j];
+    }
+    for (int e = t; e < nne; e += BT) {
+      T.eact[eb + e] = A.eact[ae + e];
+      T.elogp[eb + e] = A.elogp[ae + e];
+      T.echild[eb + e] = A.echild[ae + e];
+    }
+    if (t == 0) {
+      T.nnodes[g] = nn;
+      T.nedges[g] = nne;
+      T.full[g] = 0;
+    }
+    __syncthreads();
+  }
+}
+
+// trees to re-root on a node
+__global__ void list_moving_k(int G, const int* newroot, int* list, int* count) {
+  const int g = blockIdx.x * blockDim.x + threadIdx.x;
+  if (g < G && newroot[g] > 0) list[atomicAdd(count, 1)] = g;
 }
 
 // node reached from the root by following `labels` (engine: the moves played since the last
@@ -1105,21 +1321,22 @@ struct Search {
   model::Work work;
   char* arena = nullptr;
   int Bmax = 0;   // evaluation slots
-  int Bwork = 0;  // positions per forward
-  static constexpr int EV_CHUNK = 16384;
   int* h_counters = nullptr;  // pinned
   uint64_t seed = 1;
   long evals = 0;
   bool fake = false;     // tests: deterministic stand-in evaluator instead of the network
   uint64_t last_seed = 0;
-  NodeBufs alt{};        // second buffer set for re-rooting
+  NodeBufs alt{};        // second buffer set for re-rooting; scratch rows if rows > 0
+  int rows = 0;
   int *keep = nullptr, *newidx = nullptr, *newe0 = nullptr;  // [G * NC]
   int *newroot = nullptr, *rinit_list = nullptr, *rinit_count = nullptr;
   unsigned long long* stats = nullptr;  // self-play: see advance_k
   long moves = 0;                       // self-play moves played (host total)
 
-  // G trees, node capacity NC, edge capacity EC per tree
-  void init(model::Model* m, int G, const Config& cfg, int NC, int EC, uint64_t sd) {
+  // G trees, node capacity NC, edge capacity EC per tree. scratch_rows > 0: re-root in place through that
+  // many scratch trees instead of double-buffering all of them (many trees, few moving at a time)
+  void init(model::Model* m, int G, const Config& cfg, int NC, int EC, uint64_t sd, int scratch_rows = 0) {
+    rows = std::min(scratch_rows, G);
     net = m;
     C = cfg;
     seed = sd;
@@ -1129,14 +1346,16 @@ struct Search {
     T.P = G * C.N;
     const long NN = (long)G * NC, NE = (long)G * EC, P = T.P;
     set_bufs(T, alloc_bufs(NN, NE));
-    alt = alloc_bufs(NN, NE);
+    const long NA = rows ? (long)rows * NC : NN;
+    alt = alloc_bufs(NA, rows ? (long)rows * EC : NE);
     T.S1 = dalloc<float>(NN); T.S2 = dalloc<float>(NN); T.S3 = dalloc<float>(NN);
     T.touched = dalloc<int>(NN);
     CK(cudaMemset(T.S1, 0, NN * 4)); CK(cudaMemset(T.S2, 0, NN * 4)); CK(cudaMemset(T.S3, 0, NN * 4));
     CK(cudaMemset(T.touched, 0, NN * 4));
     T.nnodes = dalloc<int>(G); T.nedges = dalloc<int>(G); T.full = dalloc<int>(G); T.wait = dalloc<int>(G);
     CK(cudaMemset(T.nnodes, 0, G * 4)); CK(cudaMemset(T.wait, 0, G * 4));
-    keep = dalloc<int>(NN); newidx = dalloc<int>(NN); newe0 = dalloc<int>(NN);
+    keep = dalloc<int>(rows ? G + 1 : NN);  // rows: list of the moving trees, its length at [G]
+    newidx = dalloc<int>(NA); newe0 = dalloc<int>(NA);
     newroot = dalloc<int>(G); rinit_list = dalloc<int>(G); rinit_count = dalloc<int>(1);
     stats = dalloc<unsigned long long>(4);
     CK(cudaMemset(stats, 0, 32));
@@ -1160,7 +1379,6 @@ struct Search {
     CK(cudaMallocHost(&h_counters, 16));
     Bmax = (int)std::max<long>(P, G);
     Bmax = (Bmax + 511) / 512 * 512;
-    Bwork = std::min(Bmax, EV_CHUNK);
   }
   // NN cache with 2^log2 entries (~0.9 KB each); 0 disables
   // per-move budget (particles through the root); full_prob < 1: playout-cap randomization
@@ -1177,7 +1395,6 @@ struct Search {
     const long n = 1l << log2;
     T.cache_mask = n - 1;
     T.cache_version = 1;
-    T.cache_stamp = 0;
     T.ckey = dalloc<uint64_t>(n); T.cver = dalloc<uint32_t>(n); T.ctag = dalloc<uint32_t>(n);
     T.cval = dalloc<float>(n); T.cn = dalloc<int16_t>(n); T.clp = dalloc<float>(n * CACHE_MOVES);
     CK(cudaMemset(T.cver, 0, n * 4));
@@ -1189,32 +1406,24 @@ struct Search {
     CK(cudaMemcpy(&h, T.cache_hits, 8, cudaMemcpyDeviceToHost));
     return h;
   }
-  size_t work_bytes() const { return model::Work::bytes(Bwork, false); }
+  size_t work_bytes() const { return model::Work::bytes(Bmax, false); }
   void set_arena(char* a) {
     arena = a;
-    work.carve(arena, Bwork, false);
+    work.carve(arena, Bmax, false);
   }
 
   void evaluate(int count) {
     if (count == 0) return;
-    T.cache_stamp++;  // passed by value to the prior-writing kernels
     if (fake) {
       fake_priors_k<<<cdiv(count, 64), 64>>>(T, count);
       evals += count;
       return;
     }
     cudaStream_t s = net->st;
-    // forwards of at most Bwork positions (throughput is flat beyond ~16K, and the workspace stays
-    // fixed however many trees there are)
-    for (int off = 0; off < count; off += Bwork) {
-      const int n = std::min(Bwork, count - off);
-      // bucket batch sizes so only a few dozen GEMM shapes are ever tuned (padding costs < 3%)
-      const int q = n <= 256 ? 32 : n <= 2048 ? 128 : 512;
-      const int B = std::min((n + q - 1) / q * q, Bwork);
-      if (B > n) CK(cudaMemsetAsync(T.ev_obs + off + n, 0, (size_t)(B - n) * sizeof(ObsC), s));
-      model::encode_obs_k<<<B, 256, 0, s>>>(T.ev_obs + off, B, work.obs);
-      model::forward_infer(*net, work, B);
-      write_priors_k<<<cdiv(n * 32, 256), 256, 0, s>>>(T, work.pol, work.wdl, n, off);
+    for (int off = 0; off < count; off += Bmax) {
+      const int n = std::min(Bmax, count - off);
+      model::forward_infer(*net, work, n, s, T.ev_obs + off);
+      write_priors_k<<<cdiv(n * 32, 256), 256, 0, s>>>(T, model::head_w(*net), work.xfs, n, off);
     }
     evals += count;
   }
@@ -1247,6 +1456,12 @@ struct Search {
   // re-root every tree on d_newroot[g] (0 keep, r > 0 subtree of node r, -1 clear)
   void compact(const int* d_newroot) {
     cudaStream_t s = stream();
+    if (rows) {  // cleared trees (-1) get their new root from root_init_list_k
+      CK(cudaMemsetAsync(keep + T.G, 0, 4, s));
+      list_moving_k<<<cdiv(T.G, 256), 256, 0, s>>>(T.G, d_newroot, keep, keep + T.G);
+      reroot_list_k<<<rows, 256, 0, s>>>(T, alt, d_newroot, keep, keep + T.G, newidx, newe0);
+      return;
+    }
     const long NN = (long)T.G * T.NC;
     mark_k<<<cdiv(NN, 256), 256, 0, s>>>(T, d_newroot, keep);
     if (T.NC <= 256) scan_k<128><<<T.G, 128, 0, s>>>(T, keep, newidx, newe0);
@@ -1316,238 +1531,399 @@ struct Search {
   }
 };
 
-// ------------------------------------------------------------------ cohort pipeline (engine)
-// Continuous batching for one tree (G = 1). Cohorts of Cc particles, at most K in flight: cohort j
-// is selected only after cohort j-K has been backed up, so selection sees statistics at most K-1
-// cohorts stale; a leaf expanded by a cohort whose evaluation is still in flight is "pending"
-// (M = 0) and later particles stop at it (backed up like duplicates of that leaf). New leaves of
-// all cohorts go into one evaluation queue (ring); a forward of exactly Bq leaves runs on one of E
-// evaluation streams as soon as that many are queued, overlapping the tree work; when a cohort is
-// due for backup and some of its leaves are still queued, they are flushed in a smaller forward.
-// Priors and backups are applied in a fixed order on the tree stream, and every decision depends
-// only on leaf counts, so the search is reproducible (up to the float summation order of the
-// backups' atomics, as in the synchronous search). K = 1 is the paper's synchronous PMCTS.
-struct Pipeline {
-  Search* S = nullptr;
-  int Cc = 0, K = 0, Bq = 0, E = 0, R = 0, Q = 0;
-  Config Cv;
-  int* counters = nullptr;               // [K * 4]
-  unsigned long long* qtail = nullptr;   // device queue tail (total leaves queued)
-  unsigned long long* h_tail = nullptr;  // pinned [K]: queue tail after each cohort's expansion
-  std::vector<cudaEvent_t> cnt_ev;       // [K] recorded after each cohort's expansion
-  int L = 1;                             // the host learns a cohort's leaf count L steps later
-  std::vector<std::vector<cudaGraphExec_t>> fgraph;  // [stream][B / 32 - 1]: encode + forward
-  int* ev_tree = nullptr;                // queue ring [Q]
-  int* ev_node = nullptr;
-  ObsC* ev_obs = nullptr;
-  uint64_t* ev_key = nullptr;
-  std::vector<cudaStream_t> est;
-  std::vector<model::Work> ework;
-  std::vector<ObsC*> estage;             // a forward's queue range, contiguous
-  std::vector<float*> opol, owdl;        // output ring [R]
-  std::vector<cudaEvent_t> odone, owrit; // per output slot: forward done / priors written
-  struct Fwd { long a; int n, slot; };
-  std::deque<Fwd> fwds;                  // launched forwards not completely written back yet
-  long written = 0;                      // queue index up to which priors are written
-  std::vector<long> cend;                // per cohort slot: queue end of its leaves
-  std::vector<char> inflight;
-  long seq = 0, launched = 0, known = 0, nfwd = 0, learned = 0;
-  cudaEvent_t last_cnt{};                // event of the latest learned cohort (its leaves exist)
-  long sims = 0;                         // particles selected
-  unsigned long long* h_trav = nullptr;  // pinned [K]: T.trav after each cohort's selection
-  unsigned long long trav_known = 0;     // T.trav as of the latest learned cohort (if T.trav is set)
+// ------------------------------------------------------------------ continuous batching (engine)
+// One tree (G = 1), F particle slots, no iterations: every particle goes through select -> expand ->
+// evaluate -> back up on its own, like sequences in LLM continuous batching.
+//   workers   one persistent kernel, a block per SM: each takes the next queued leaf, runs the
+//             network on it, writes the priors of its legal moves and flags the slot as landed.
+//             No launches and no batch to wait for: an SM is never idle while a leaf is queued.
+//   rounds    a CUDA graph launched back to back on the tree stream (the remaining SMs):
+//     collect   waits until min_batch slots can make progress (or nothing is being evaluated);
+//               publishes landed evaluations (M = 1); a slot whose leaf has a value (landed, cache
+//               hit, terminal, or evaluated for another particle) is ready
+//     backup    the ready particles, as one importance-weighted batch (those on the same leaf merge);
+//               min_batch keeps it large enough for the self-normalised weights to mean something
+//     select    a new particle in every free slot; it stops at a leaf that is still pending
+//     expand    new leaves; the ones that need the network are queued
+// The host only keeps rounds enqueued and watches the clock. sync: collect waits for all slots, i.e.
+// the paper's synchronous PMCTS with N = F (checked node for node). Otherwise the tree depends on the
+// order in which evaluations land, so searches are not bit-reproducible.
+struct FlowCtl {  // pinned, shared with the device
+  volatile long long target;             // host -> device: total particles that may be started
+  volatile int inflight, full;           // device -> host, after a round
+  volatile long long started;
+  volatile unsigned long long evals, trav, seq;
+};
 
-  // cohorts of cc particles, k in flight, forwards of bq leaves on e streams. The Search must have
-  // been initialised with G = 1 and C.N >= cc * k (particle arrays).
-  void init(Search& s, int cc, int k, int bq, int e) {
-    S = &s;
-    Cc = cc; K = k; Bq = std::max(32, (bq + 31) / 32 * 32); E = e;
-    if (S->T.G != 1 || S->C.N < Cc * K) { fprintf(stderr, "Pipeline: bad Search shape\n"); exit(1); }
-    Cv = S->C;
-    Cv.N = Cc;
-    Q = 1;
-    while (Q < 2 * (K * Cc + Bq) + 64) Q <<= 1;
-    R = (K * Cc + Bq - 1) / Bq + 3;
-    counters = dalloc<int>(4 * K);
-    qtail = dalloc<unsigned long long>(1);
-    CK(cudaMemset(qtail, 0, 8));
-    CK(cudaMallocHost(&h_tail, 8 * K));
-    CK(cudaMallocHost(&h_trav, 8 * K));
-    L = K > 1 ? 1 : 0;
-    cnt_ev.resize(K);
-    for (auto& ev : cnt_ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
-    ev_tree = dalloc<int>(Q); ev_node = dalloc<int>(Q); ev_key = dalloc<uint64_t>(Q);
-    ev_obs = dalloc<ObsC>(Q);
-    CK(cudaMemset(ev_obs, 0, sizeof(ObsC) * Q));
-    est.resize(E); ework.resize(E); estage.resize(E);
-    for (int i = 0; i < E; i++) {
-      if (!S->fake) {
-        CK(cudaStreamCreateWithFlags(&est[i], cudaStreamNonBlocking));
-        ework[i].carve(dalloc<char>(model::Work::bytes(Bq, false)), Bq, false);
+__global__ void collect_k(Trees T, int minb, const FlowCtl* ctl) {
+  extern __shared__ int sm[];
+  const int F = T.P, p = threadIdx.x;
+  int* key = sm;             // [F] -2 free, -1 waiting, else leaf * 2 + (terminal arrival)
+  int* cnt = sm + F;         // slots: [0] can make progress, [1] waiting for an evaluation, [2] may start
+  const int kind = p < F ? T.pkind[p] : -1, leaf = kind >= 0 ? T.pleaf[p] : -1;
+  const bool pend = kind >= 0 && T.Mm[leaf] == 0.f;
+  if (p == 0) {
+    T.counters[0] = T.counters[2] = 0;
+    cnt[2] = (int)min((long long)F, max(0ll, ctl->target - *T.started));
+  }
+  bool landed = false;
+  while (true) {
+    if (p == 0) cnt[0] = cnt[1] = 0;
+    if (kind == 0 && pend && !landed) landed = *(volatile uint8_t*)&T.evdone[p];
+    __syncthreads();
+    if (p < F) {
+      if (pend && kind == 0 && !landed) atomicAdd(&cnt[1], 1);
+      if (kind < 0 ? cnt[2] > 0 : !pend || landed) atomicAdd(&cnt[0], 1);  // free (and refillable), or ready
+    }
+    __syncthreads();
+    // a waiting slot always has an owner (kind 0) whose evaluation is queued or running
+    const bool go = cnt[1] == 0 || cnt[0] >= minb;
+    __syncthreads();
+    if (go) break;
+  }
+  if (landed) {
+    T.evdone[p] = 0;
+    T.Mm[leaf] = 1.f;
+  }
+  __syncthreads();
+  if (p < F) key[p] = kind < 0 ? -2 : T.Mm[leaf] == 0.f ? -1 : leaf * 2 + (kind == 1);
+  __syncthreads();
+  int before = 0, count = 0, owner = p;
+  if (p < F)
+    for (int q = 0; q < F; q++) {
+      const int k = key[q];
+      before += q < p && k != -1;
+      if (k >= 0 && k == key[p]) {
+        count++;
+        if (q < owner) owner = q;
       }
-      estage[i] = dalloc<ObsC>(Bq);
-      CK(cudaMemset(estage[i], 0, sizeof(ObsC) * Bq));
     }
-    opol.resize(R); owdl.resize(R); odone.resize(R); owrit.resize(R);
-    for (int i = 0; i < R; i++) {
-      if (!S->fake) { opol[i] = dalloc<float>((size_t)Bq * model::NA); owdl[i] = dalloc<float>((size_t)Bq * 3); }
-      CK(cudaEventCreateWithFlags(&odone[i], cudaEventDisableTiming));
-      CK(cudaEventCreateWithFlags(&owrit[i], cudaEventDisableTiming));
-      CK(cudaEventRecord(owrit[i], S->stream()));
+  if (p < F && key[p] != -1) T.fslot[before] = p;
+  if (count && owner == p) {
+    const int u = atomicAdd(&T.counters[0], 1);
+    T.uq_part[u] = p;
+    T.uq_count[u] = count;
+  }
+  if (p == F - 1) {
+    const int nf = before + (key[p] != -1);
+    T.nsel[0] = nf;
+    T.nsel[1] = min(nf, cnt[2]);
+    *T.started += T.nsel[1];
+  }
+}
+
+// new particles with the same new leaf merge; the first one owns the leaf's evaluation
+__global__ void dedup_flow_k(Trees T) {
+  extern __shared__ int sm[];
+  const int i = threadIdx.x, n = T.nsel[1], F = T.P;
+  int *edge = sm, *newn = sm + F;
+  const int p = i < n ? T.fslot[i] : -1;
+  const int kind = i < n ? T.pkind[p] : 2, d = i < n ? T.plen[p] : 0;
+  int e = -1, pn = -1;
+  if (kind == 0 || kind == 3) {
+    pn = T.pnode[(long)p * MAXD + d - 1];
+    e = T.edge0[pn] + T.pedge[(long)p * MAXD + d - 1];
+  }
+  if (i == 0) T.counters[0] = 0;
+  if (i < F) edge[i] = kind == 0 ? e : -1;
+  __syncthreads();
+  int owner = i, count = 0;
+  if (kind == 0) {
+    for (int j = 0; j < n; j++)
+      if (edge[j] == e) {
+        if (j < owner) owner = j;
+        count++;
+      }
+    if (owner == i) {
+      int x = atomicAdd(&T.nnodes[0], 1);
+      if (x >= T.NC) {  // node pool full: drop this leaf
+        T.full[0] = 1;
+        x = -1;
+      } else {
+        T.echild[e] = x;
+        T.parent[x] = pn;
+        T.depth[x] = T.depth[pn] + 1;
+        T.pos[x] = T.pos[pn];
+        T.nedge[x] = 0;
+        T.term[x] = 0;
+        T.npass[x] = count;
+        const int u = atomicAdd(&T.counters[0], 1);
+        T.uq_part[u] = p;
+        T.uq_node[u] = x;
+      }
+      newn[i] = x;
     }
-    cend.assign(K, 0);
-    inflight.assign(K, 0);
+  }
+  __syncthreads();
+  if (i >= n) return;
+  int leaf = -1;
+  if (kind == 0) {
+    leaf = newn[owner];
+    if (owner != i) T.pkind[p] = 3;  // waits for the owner's evaluation
+  } else if (kind == 3) {
+    leaf = T.echild[e];
+  } else if (kind == 1) {
+    leaf = T.pnode[(long)p * MAXD + d];
+  }
+  T.pleaf[p] = leaf;
+  if (leaf < 0) T.pkind[p] = -1;
+}
+
+// end of a round: report to the host
+__global__ void status_k(Trees T, FlowCtl* ctl) {
+  __shared__ int nf;
+  const int p = threadIdx.x;
+  if (p == 0) nf = 0;
+  __syncthreads();
+  if (p < T.P && T.pkind[p] >= 0) atomicAdd(&nf, 1);
+  __syncthreads();
+  if (p == 0) {
+    ctl->inflight = nf;
+    ctl->started = *T.started;
+    ctl->full = T.full[0];
+    ctl->evals = *T.qtail;
+    ctl->trav = T.trav ? *T.trav : 0;
+    *T.rseed += T.nsel[1] > 0;
+    __threadfence_system();
+    ctl->seq = ctl->seq + 1;
+  }
+}
+
+// Persistent evaluation workers, one position per block at a time, until *stop. Everything the tree
+// kernels write while a worker runs is read with volatile loads (its L1 is never invalidated).
+template <bool FAKE>
+__global__ void __launch_bounds__(model::NW * 32, 1)
+    worker_k(const model::NetW W, const model::HeadW H, Trees T, unsigned long long* qhead, const int* stop) {
+  using namespace model;
+  extern __shared__ __align__(128) char nk_sm[];
+  __shared__ int s_slot, s_node, s_n, s_e0, s_ins;
+  __shared__ uint64_t s_key;
+  __shared__ float s_val;
+  char* sm = nk_sm;
+  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2;
+  while (true) {
+    if (tid == 0) {
+      volatile int* q = &T.evq[(int)atomicAdd(qhead, 1ull) & T.qmask];
+      int s = -1;
+      while ((s = *q) < 0 && !*(const volatile int*)stop) __nanosleep(200);
+      s_slot = s;
+      if (s >= 0) {
+        *q = -1;
+        __threadfence();
+        const int nd = *(volatile int*)&T.pleaf[s];
+        s_node = nd;
+        s_key = *(volatile uint64_t*)&T.ev_key[s];
+        s_n = *(volatile int16_t*)&T.nedge[nd];
+        s_e0 = *(volatile int*)&T.edge0[nd];
+      }
+    }
+    __syncthreads();
+    if (s_slot < 0) return;
+    if constexpr (FAKE) {
+      if (tid == 0) fake_eval(T, 0, s_node, s_key);
+    } else {
+      chess::ObsC* obs = (chess::ObsC*)(sm + SM_LAM);  // free until the position module
+      for (int i = tid; i < (int)sizeof(chess::ObsC) / 4; i += NW * 32)
+        ((uint32_t*)obs)[i] = ((volatile uint32_t*)&T.ev_obs[s_slot])[i];
+      __syncthreads();
+      float x[NTT][4];
+      nk_body<true>(W, obs, nullptr, nullptr, sm, x);
+      __syncthreads();
+      const int node = s_node, n = s_n, e0 = s_e0;  // (not kept in registers during the network)
+      float* row = (float*)sm;  // [2][D] final VAL, POL rows
+      float2* red = (float2*)(row + 2 * D);
+      int16_t* acts = (int16_t*)(red + NW);
+      if ((lane & 3) == 0) {
+        float* d = row + w * 16 + g;
+        d[0] = x[NTT - 1][0]; d[D] = x[NTT - 1][1]; d[8] = x[NTT - 1][2]; d[D + 8] = x[NTT - 1][3];
+      }
+      if (tid < n) acts[tid] = *(volatile int16_t*)&T.eact[e0 + tid];
+      __syncthreads();
+      float l = -INFINITY;
+      if (32 * w < n) l = move_logits(H, row + D, acts, n, 32 * w, lane);  // warp w: moves 32 w ..
+      const float wm = warp_max(l), ws = warp_sum(tid < n ? __expf(l - wm) : 0.f);
+      if (lane == 0) red[w] = make_float2(wm, ws);
+      const long ci = (long)(s_key & (uint64_t)T.cache_mask);
+      if (w == 0) {
+        const float v = value_head(H, row, lane);
+        if (lane == 0) { s_val = v; s_ins = cache_claim(T, ci); }
+      }
+      __syncthreads();
+      float mx = -INFINITY, sum = 0.f;
+#pragma unroll
+      for (int i = 0; i < NW; i++) mx = fmaxf(mx, red[i].x);
+#pragma unroll
+      for (int i = 0; i < NW; i++) sum += 32 * i < n ? red[i].y * __expf(red[i].x - mx) : 0.f;
+      if (tid < n) {
+        const float lp = l - mx - __logf(sum);
+        T.elogp[e0 + tid] = lp;
+        if (s_ins) T.clp[ci * CACHE_MOVES + tid] = lp;
+      }
+      __threadfence();
+      __syncthreads();
+      if (tid == 0) {
+        T.vraw[node] = T.v[node] = s_val;
+        if (s_ins) cache_commit(T, ci, s_key, n, s_val);
+      }
+    }
+    if (tid == 0) {
+      __threadfence();
+      *(volatile uint8_t*)&T.evdone[s_slot] = 1;
+    }
+    __syncthreads();
+  }
+}
+
+struct Flow {
+  Search* S = nullptr;
+  int F = 0, minb = 0, workers = 0;
+  Trees base{};                  // Flow fields (the node buffers are taken from S->T)
+  FlowCtl* ctl = nullptr;
+  unsigned long long* qhead = nullptr;
+  int* stop = nullptr;
+  cudaStream_t ts{}, ws{}, cs{};  // tree rounds, workers, control
+  struct RoundGraph { int* key; cudaGraphExec_t g; } graphs[2] = {};  // one per node buffer set (re-rooting swaps them)
+  unsigned long long rounds = 0;
+  bool running = false;
+  static constexpr int DEPTH = 2;  // rounds enqueued ahead
+
+  // S must have been initialised with G = 1 and C.N = particles. sync: min_batch is ignored
+  void init(Search& s, int particles, int min_batch, bool sync, int nworkers = 0) {
+    S = &s;
+    F = particles;
+    minb = sync ? INT_MAX : std::max(1, std::min(min_batch, F));
+    if (S->T.G != 1 || S->T.P != F || F > 1024) { fprintf(stderr, "Flow: bad Search shape\n"); exit(1); }
+    int sms;
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
+    // a worker fills its SM; the tree kernels need some of their own or they could never run
+    workers = std::max(1, std::min({nworkers > 0 ? nworkers : sms * 15 / 16, sms - std::min(8, sms / 2), F}));
+    int q = 1;
+    while (q < 2 * F) q <<= 1;
+    base.fslot = dalloc<int>(F);
+    base.nsel = dalloc<int>(2);
+    base.started = dalloc<long long>(1);
+    base.pleaf = dalloc<int>(F);
+    base.evdone = dalloc<uint8_t>(F);
+    base.evq = dalloc<int>(q);
+    base.qtail = dalloc<unsigned long long>(1);
+    base.rseed = dalloc<uint64_t>(1);
+    base.qmask = q - 1;
+    qhead = dalloc<unsigned long long>(1);
+    stop = dalloc<int>(1);
+    CK(cudaMemset(base.evdone, 0, F));
+    CK(cudaMemset(base.evq, 0xff, q * 4l));
+    CK(cudaMemset(base.qtail, 0, 8));
+    CK(cudaMemset(base.started, 0, 8));
+    CK(cudaMemcpy(base.rseed, &S->seed, 8, cudaMemcpyHostToDevice));
+    CK(cudaMemset(S->T.pkind, 0xff, F * 4));  // all slots free
+    CK(cudaMallocHost(&ctl, sizeof(FlowCtl)));
+    memset((void*)ctl, 0, sizeof(FlowCtl));
+    CK(cudaStreamCreateWithPriority(&ts, cudaStreamNonBlocking, -5));
+    CK(cudaStreamCreateWithFlags(&ws, cudaStreamNonBlocking));
+    CK(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
+    CK(cudaFuncSetAttribute(worker_k<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, model::NK_SMEM_ALLOC));
+    CK(cudaDeviceSynchronize());
   }
 
-  Trees view(int k) const {
+  Trees view() const {
     Trees v = S->T;
-    v.P = Cc;
-    const long po = (long)k * Cc;
-    v.pnode = S->T.pnode + po * MAXD; v.pedge = S->T.pedge + po * MAXD; v.pratio = S->T.pratio + po * MAXD;
-    v.plen = S->T.plen + po; v.pkind = S->T.pkind + po; v.ppi = S->T.ppi + po;
-    v.uq_part = S->T.uq_part + po; v.uq_count = S->T.uq_count + po; v.uq_node = S->T.uq_node + po;
-    v.touch_list = S->T.touch_list + po * (MAXD + 1);
-    v.counters = counters + 4 * k;
-    v.ev_tree = ev_tree; v.ev_node = ev_node; v.ev_obs = ev_obs; v.ev_key = ev_key;
-    v.qtail = qtail;
-    v.qcap = Q;
+    v.fslot = base.fslot; v.nsel = base.nsel; v.started = base.started; v.pleaf = base.pleaf;
+    v.evdone = base.evdone; v.evq = base.evq; v.qtail = base.qtail; v.rseed = base.rseed; v.qmask = base.qmask;
     return v;
   }
 
-  void launch_fwd(long a, int n) {
-    const int slot = (int)(nfwd % R), e = (int)(nfwd % E);
-    for (const Fwd& f : fwds)
-      if (f.slot == slot) { fprintf(stderr, "Pipeline: output ring overrun\n"); exit(1); }
-    if (!S->fake) {
-      cudaStream_t es = est[e];
-      CK(cudaStreamWaitEvent(es, last_cnt));       // leaves produced
-      CK(cudaStreamWaitEvent(es, owrit[slot]));    // output slot free
-      const int a0 = (int)(a & (Q - 1)), n1 = std::min(n, Q - a0);
-      CK(cudaMemcpyAsync(estage[e], ev_obs + a0, sizeof(ObsC) * n1, cudaMemcpyDeviceToDevice, es));
-      if (n1 < n) CK(cudaMemcpyAsync(estage[e] + n1, ev_obs, sizeof(ObsC) * (n - n1), cudaMemcpyDeviceToDevice, es));
-      const int B = std::min(Bq, (n + 31) / 32 * 32);  // rows past n: stale, ignored
-      if (!fgraph.empty()) {
-        CK(cudaGraphLaunch(fgraph[e][B / 32 - 1], es));
-      } else {
-        model::encode_obs_k<<<B, 256, 0, es>>>(estage[e], B, ework[e].obs);
-        model::forward_infer(*S->net, ework[e], B, es);
-      }
-      CK(cudaMemcpyAsync(opol[slot], ework[e].pol, sizeof(float) * n * model::NA, cudaMemcpyDeviceToDevice, es));
-      CK(cudaMemcpyAsync(owdl[slot], ework[e].wdl, sizeof(float) * n * 3, cudaMemcpyDeviceToDevice, es));
-      CK(cudaEventRecord(odone[slot], es));
+  cudaGraphExec_t graph() {
+    const Trees v = view();
+    int gi = 0;
+    for (; gi < 2; gi++)
+      if (!graphs[gi].key || graphs[gi].key == v.parent) break;
+    if (gi == 2) { fprintf(stderr, "Flow: unknown node buffers\n"); exit(1); }
+    if (!graphs[gi].key) {
+      const int T1 = (F + 31) / 32 * 32, W = cdiv((long)F * 32, 256);
+      cudaGraph_t g;
+      CK(cudaStreamBeginCapture(ts, cudaStreamCaptureModeThreadLocal));
+      collect_k<<<1, T1, (F + 3) * 4, ts>>>(v, minb, ctl);
+      backup_k<<<W, 256, 0, ts>>>(v, S->C);
+      finalize_k<<<4, 256, 0, ts>>>(v);
+      select_k<<<W, 256, 0, ts>>>(v, S->C, 0);
+      dedup_flow_k<<<1, T1, 2 * F * 4, ts>>>(v);
+      expand_k<<<W, 256, 0, ts>>>(v);
+      status_k<<<1, T1, 0, ts>>>(v, ctl);
+      CK(cudaStreamEndCapture(ts, &g));
+      CK(cudaGraphInstantiate(&graphs[gi].g, g, 0));
+      CK(cudaGraphDestroy(g));
+      graphs[gi].key = v.parent;
     }
-    fwds.push_back({a, n, slot});
-    launched = a + n;
-    nfwd++;
+    return graphs[gi].g;
   }
 
-  // apply evaluations up to queue index `upto` to the tree (tree stream), oldest forward first. A
-  // cohort's leaves stop being pending exactly at its backup, whatever their order in the queue.
-  void write_upto(long upto) {
-    cudaStream_t ts = S->stream();
-    while (written < upto && !fwds.empty()) {
-      const Fwd f = fwds.front();
-      const long lo = std::max(written, f.a), hi = std::min(upto, f.a + f.n);
-      if (hi > lo) {
-        Trees v = view(0);
-        v.cache_stamp = ++S->T.cache_stamp;
-        const int cnt = (int)(hi - lo), s0 = (int)(lo & (Q - 1)), r0 = (int)(lo - f.a);
-        if (S->fake) {
-          fake_priors_k<<<cdiv(cnt, 64), 64, 0, ts>>>(v, cnt, s0);
-        } else {
-          CK(cudaStreamWaitEvent(ts, odone[f.slot]));
-          write_priors_k<<<cdiv(cnt * 32, 256), 256, 0, ts>>>(v, opol[f.slot] + (long)r0 * model::NA,
-                                                             owdl[f.slot] + (long)r0 * 3, cnt, s0);
+  // spin until round r has finished (GPU errors are reported instead of hanging)
+  void wait_round(unsigned long long r) {
+    for (long i = 1; ctl->seq < r; i++) {
+      __builtin_ia32_pause();
+      if (i % 1000000 == 0)
+        for (auto s : {ts, ws}) {
+          const cudaError_t e = cudaStreamQuery(s);
+          if (e != cudaErrorNotReady) CK(e);
         }
-        written = hi;
-      }
-      if (written >= f.a + f.n) {
-        CK(cudaEventRecord(owrit[f.slot], ts));
-        fwds.pop_front();
-      } else {
-        break;
-      }
     }
+    __sync_synchronize();
+  }
+  void launch_round() {
+    CK(cudaGraphLaunch(graph(), ts));
+    rounds++;
   }
 
-  // back up the cohort in slot k (all its leaves evaluated first)
-  // the host learns cohort j's queue end (its expansion has completed); launches full forwards
-  void learn(long j) {
-    const int k = (int)(j % K);
-    CK(cudaEventSynchronize(cnt_ev[k]));
-    last_cnt = cnt_ev[k];
-    known = (long)h_tail[k];
-    if (S->T.trav) trav_known = h_trav[k];
-    cend[k] = known;
-    learned = j + 1;
-    while (known - launched >= Bq) launch_fwd(launched, Bq);
+  // The search runs between start() and finish(). While the workers are resident nothing may wait for
+  // the whole device (cudaDeviceSynchronize, cudaFree, first use of a kernel).
+  void start() {
+    CK(cudaDeviceSynchronize());  // the Search's own streams
+    ctl->target = ctl->started;   // an empty round first: loads the graph before the workers occupy the GPU
+    __sync_synchronize();
+    launch_round();
+    CK(cudaStreamSynchronize(ts));
+    CK(cudaMemsetAsync(stop, 0, 4, ws));
+    CK(cudaMemcpyAsync(qhead, base.qtail, 8, cudaMemcpyDeviceToDevice, ws));
+    const Trees v = view();
+    static const model::NetW none{};
+    if (S->fake) worker_k<true><<<workers, model::NW * 32, 0, ws>>>(none, model::HeadW{}, v, qhead, stop);
+    else
+      worker_k<false><<<workers, model::NW * 32, model::NK_SMEM_ALLOC, ws>>>(*(const model::NetW*)S->net->netk,
+                                                                            model::head_w(*S->net), v, qhead, stop);
+    CK(cudaGetLastError());
+    running = true;
+    ctl->target = LLONG_MAX;
   }
-
-  void finish(int k) {
-    while (launched < cend[k]) launch_fwd(launched, (int)std::min<long>(Bq, cend[k] - launched));
-    write_upto(cend[k]);
-    cudaStream_t ts = S->stream();
-    const Trees v = view(k);
-    backup_k<<<cdiv((long)Cc * 32, 256), 256, 0, ts>>>(v, Cv);
-    finalize_k<<<cdiv((long)Cc * MAXD, 256), 256, 0, ts>>>(v);
-    inflight[k] = 0;
-  }
-
-  // select (and expand) the next cohort; back up the one that has to make room first. Every
-  // decision depends only on leaf counts learned at fixed points (cohort seq - L at step seq).
+  // keep DEPTH rounds enqueued; returns when the oldest one has finished
   void step() {
-    const int k = (int)(seq % K);
-    if (seq - L >= learned && seq - L >= 0) learn(seq - L);
-    if (inflight[k]) {
-      while (learned <= seq - K) learn(learned);
-      finish(k);
+    launch_round();
+    wait_round(rounds - (DEPTH - 1));
+  }
+  // everything in flight lands and is backed up; the workers exit
+  void finish() {
+    if (!running) return;
+    if (ctl->target > ctl->started) ctl->target = 0;
+    __sync_synchronize();
+    wait_round(rounds);
+    while (ctl->inflight > 0) {
+      launch_round();
+      wait_round(rounds);
     }
-    cudaStream_t ts = S->stream();
-    const Trees v = view(k);
-    CK(cudaMemsetAsync(v.counters, 0, 16, ts));
-    S->last_seed = Search::mix64_host(S->seed++);
-    select_k<<<cdiv((long)Cc * 32, 256), 256, 0, ts>>>(v, Cv, S->last_seed);
-    dedup_k<<<1, (Cc + 31) / 32 * 32, Cc * sizeof(long long), ts>>>(v, Cv);
-    expand_k<<<cdiv((long)Cc * 32, 256), 256, 0, ts>>>(v);
-    CK(cudaMemcpyAsync(h_tail + k, qtail, 8, cudaMemcpyDeviceToHost, ts));
-    if (S->T.trav) CK(cudaMemcpyAsync(h_trav + k, S->T.trav, 8, cudaMemcpyDeviceToHost, ts));
-    CK(cudaEventRecord(cnt_ev[k], ts));
-    inflight[k] = 1;
-    seq++;
-    sims += Cc;
-    if (L == 0) learn(seq - 1);
+    CK(cudaMemsetAsync(stop, 1, 4, cs));
+    CK(cudaStreamSynchronize(ws));
+    CK(cudaStreamSynchronize(ts));
+    running = false;
   }
-
-  // first-use costs outside the clock: GEMM autotuning of every forward size, per-stream workspaces
-  // then every (stream, size) forward is captured as a CUDA graph: one launch per forward
-  void warmup() {
-    if (S->fake) return;
-    for (int B = 32; B <= Bq; B += 32) model::forward_infer(*S->net, ework[0], B, est[0]);
-    for (int i = 0; i < E; i++) model::forward_infer(*S->net, ework[i], Bq, est[i]);
-    CK(cudaDeviceSynchronize());
-    fgraph.assign(E, std::vector<cudaGraphExec_t>(Bq / 32));
-    for (int i = 0; i < E; i++)
-      for (int B = 32; B <= Bq; B += 32) {
-        cudaGraph_t g;
-        CK(cudaStreamBeginCapture(est[i], cudaStreamCaptureModeThreadLocal));
-        model::encode_obs_k<<<B, 256, 0, est[i]>>>(estage[i], B, ework[i].obs);
-        model::forward_infer(*S->net, ework[i], B, est[i]);
-        CK(cudaStreamEndCapture(est[i], &g));
-        CK(cudaGraphInstantiate(&fgraph[i][B / 32 - 1], g, 0));
-        CK(cudaGraphDestroy(g));
-      }
+  // start exactly n more particles and back all of them up (tests)
+  void run(long n) {
+    const long long t = ctl->started + n;
+    start();
+    ctl->target = t;
+    while (ctl->started < t) step();
+    finish();
   }
-
-  // back up everything in flight (before reading the root, moving or re-rooting)
-  void drain() {
-    while (learned < seq) learn(learned);
-    for (int i = 0; i < K; i++) {
-      const int k = (int)((seq + i) % K);
-      if (inflight[k]) finish(k);
-    }
-    write_upto(launched);
-  }
-  long evals() const { return known; }
+  long evals() const { return (long)ctl->evals; }
+  long sims() const { return (long)ctl->started; }
 };
 
 }  // namespace pmcts

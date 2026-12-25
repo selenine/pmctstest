@@ -372,6 +372,270 @@ HD bool is_terminal(const Pos& p, int prior_repeats, bool* mate) {
          p.step >= MAX_STEPS;
 }
 
+#ifdef __CUDACC__
+// ------------------------------------------------------------------ warp-parallel rules
+// The same rules with one warp per position: lane l holds squares l and l + 32, bitboards come from
+// ballots, legality from check / pin masks. Same results and same move order as the serial code above
+// (test_chess compares them on random games).
+
+struct WarpPos {
+  int8_t c0, c1;  // pieces on squares lane, lane + 32 (side-to-move view)
+  int castling, ep, color, halfmove, step;
+  uint64_t hash;
+};
+
+__device__ __forceinline__ uint64_t warp_xor64(uint64_t v) {
+  uint32_t lo = (uint32_t)v, hi = (uint32_t)(v >> 32);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) {
+    lo ^= __shfl_xor_sync(0xffffffffu, lo, o);
+    hi ^= __shfl_xor_sync(0xffffffffu, hi, o);
+  }
+  return (uint64_t)hi << 32 | lo;
+}
+
+// play() from a position in global memory
+__device__ __forceinline__ void warp_play(const Pos& s, int label, int lane, WarpPos& q) {
+  const Move m = decode(label);
+  const int8_t piece = s.board[m.from], tgt = s.board[m.to];
+  const int ep = s.ep;
+  const bool pawn = piece == PAWN, epcap = ep >= 0 && pawn && ep == m.to;
+  const bool dbl = pawn && (m.to - m.from == 2 || m.from - m.to == 2);
+  const bool oq = piece == KING && m.from == 32 && m.to == 16, ok = piece == KING && m.from == 32 && m.to == 48;
+  q.halfmove = (tgt < 0 || dbl || pawn) ? 0 : s.halfmove + 1;
+  int c = s.castling;
+  if (m.from == 32 || m.from == 0) c &= ~1;
+  if (m.from == 32 || m.from == 56) c &= ~2;
+  if (m.to == 7) c &= ~4;
+  if (m.to == 63) c &= ~8;
+  int8_t np = piece;
+  if (pawn && (m.from & 7) == 6 && m.under < 0) np = QUEEN;
+  if (m.under >= 0) np = m.under == 0 ? ROOK : m.under == 1 ? BISHOP : KNIGHT;
+  auto after = [&](int x) -> int8_t {
+    int8_t v = s.board[x];
+    if (epcap && x == m.to - 1) v = 0;
+    if (oq) v = x == 0 ? 0 : x == 24 ? (int8_t)ROOK : v;
+    if (ok) v = x == 56 ? 0 : x == 40 ? (int8_t)ROOK : v;
+    if (x == m.from) v = 0;
+    if (x == m.to) v = np;
+    return (int8_t)-v;
+  };
+  q.c0 = after(lane ^ 7);  // seen from the other side: ranks mirrored
+  q.c1 = after((lane + 32) ^ 7);
+  q.color = s.color ^ 1;
+  q.ep = dbl ? ((m.to + m.from) / 2) ^ 7 : -1;
+  q.castling = ((c >> 2) & 3) | ((c & 3) << 2);
+  q.step = s.step + 1;
+  uint64_t h = warp_xor64(ZB[lane * 13 + q.c0 + 6] ^ ZB[(lane + 32) * 13 + q.c1 + 6]);
+  if (q.color == 0) h ^= ZOBRIST_SIDE;
+#pragma unroll
+  for (int k = 0; k < 4; k++)
+    if (q.castling >> k & 1) h ^= ZC[k];
+  q.hash = h ^ ZEP[q.ep < 0 ? 64 : q.ep];
+}
+__device__ __forceinline__ void warp_store(const WarpPos& q, int lane, Pos& p) {
+  p.board[lane] = q.c0;
+  p.board[lane + 32] = q.c1;
+  if (lane == 0) {
+    p.castling = (uint8_t)q.castling;
+    p.ep = (int8_t)q.ep;
+    p.color = (uint8_t)q.color;
+    p.pad = 0;
+    p.halfmove = (int16_t)q.halfmove;
+    p.step = (int16_t)q.step;
+    p.hash = q.hash;
+  }
+}
+
+struct Boards {
+  uint64_t my[7], op[7];  // by piece type
+  uint64_t mine, occ;
+};
+__device__ __forceinline__ Boards warp_boards(int c0, int c1) {
+  Boards b;
+  auto set = [&](int v) { return (uint64_t)__ballot_sync(0xffffffffu, c1 == v) << 32 | __ballot_sync(0xffffffffu, c0 == v); };
+  b.mine = b.occ = 0;
+#pragma unroll
+  for (int t = 1; t <= 6; t++) {
+    b.my[t] = set(t);
+    b.op[t] = set(-t);
+    b.mine |= b.my[t];
+    b.occ |= b.my[t] | b.op[t];
+  }
+  return b;
+}
+__device__ __forceinline__ uint64_t bit(int s) { return 1ull << s; }
+__device__ __forceinline__ bool has(uint64_t b, int s) { return b >> s & 1; }
+
+// steps in direction k: 4 rook directions, then 4 bishop ones (order of gen_square)
+__device__ __forceinline__ int dir_f(int k) { return (k == 2 || k == 4 || k == 5) - (k == 3 || k >= 6); }
+__device__ __forceinline__ int dir_r(int k) { return (k == 0 || k == 4 || k == 6) - (k == 1 || k == 5 || k == 7); }
+__device__ __forceinline__ int kn_f(int k) { return (k == 0 || k == 3 ? 1 : k == 1 || k == 2 ? 2 : k == 4 || k == 7 ? -1 : -2); }
+__device__ __forceinline__ int kn_r(int k) { return k == 0 || k == 7 ? 2 : k == 1 || k == 6 ? 1 : k == 2 || k == 5 ? -1 : -2; }
+
+// is `pos` attacked by the opponent, given the occupancy and the opponent's pawns?
+__device__ __forceinline__ bool attacked_bb(const Boards& b, uint64_t occ, uint64_t pawns, int pos) {
+  const int f0 = pos >> 3, r0 = pos & 7;
+  bool hit = false;
+  if (r0 < 7) hit = (f0 > 0 && has(pawns, pos - 7)) || (f0 < 7 && has(pawns, pos + 9));
+#pragma unroll
+  for (int k = 0; k < 8; k++) {
+    const int f = f0 + kn_f(k), r = r0 + kn_r(k);
+    hit |= on_board(f, r) && has(b.op[KNIGHT], (f * 8 + r) & 63);
+  }
+#pragma unroll
+  for (int k = 0; k < 8; k++) {
+    const int df = dir_f(k), dr = dir_r(k);
+    const uint64_t sl = b.op[QUEEN] | (k < 4 ? b.op[ROOK] : b.op[BISHOP]);
+    int f = f0 + df, r = r0 + dr;
+    if (on_board(f, r) && has(b.op[KING], f * 8 + r)) hit = true;
+    while (!hit && on_board(f, r)) {
+      const int x = f * 8 + r;
+      if (has(occ, x)) { hit = has(sl, x); break; }
+      f += df; r += dr;
+    }
+  }
+  return hit;
+}
+
+// Legal moves: this lane's share (squares 2 lane, 2 lane + 1; castling on lane 31) into mv, in the
+// serial order when the lanes are concatenated. *check: the side to move is in check.
+__device__ __forceinline__ int warp_moves(const Boards& b, int castling, int ep, int lane, int16_t* mv, bool* check) {
+  const int ksq = b.my[KING] ? __ffsll(b.my[KING]) - 1 : 0;
+  const int kf = ksq >> 3, kr = ksq & 7;
+  // checkers and pins from the king's point of view: direction k = lane & 7, shared by ballots
+  uint64_t evade = ~0ull;            // squares that resolve every check
+  int pinned = -1;                   // own piece pinned in direction k ..
+  uint64_t line = 0;                 // .. and the squares it may still move to
+  {
+    const int k = lane & 7, df = dir_f(k), dr = dir_r(k);
+    const uint64_t sl = b.op[QUEEN] | (k < 4 ? b.op[ROOK] : b.op[BISHOP]);
+    int own = -1;
+    for (int f = kf + df, r = kr + dr; on_board(f, r); f += df, r += dr) {
+      const int x = f * 8 + r;
+      line |= bit(x);
+      if (!has(b.occ, x)) continue;
+      if (has(b.mine, x)) {
+        if (own >= 0) break;
+        own = x;
+        continue;
+      }
+      if (has(sl, x)) {
+        if (own >= 0) pinned = own;
+        else evade = line;
+      }
+      break;
+    }
+    const int nf = kf + kn_f(k), nr = kr + kn_r(k);
+    uint64_t ev2 = ~0ull;
+    if (on_board(nf, nr) && has(b.op[KNIGHT], nf * 8 + nr)) ev2 = bit(nf * 8 + nr);
+    if (k < 2 && kr < 7) {  // pawns
+      const int pf = kf + (k ? 1 : -1), x = pf * 8 + kr + 1;
+      if (pf >= 0 && pf < 8 && has(b.op[PAWN], x)) evade &= bit(x);
+    }
+    evade &= ev2;
+    uint32_t lo = (uint32_t)evade, hi = (uint32_t)(evade >> 32);
+#pragma unroll
+    for (int o = 4; o; o >>= 1) {
+      lo &= __shfl_xor_sync(0xffffffffu, lo, o);
+      hi &= __shfl_xor_sync(0xffffffffu, hi, o);
+    }
+    evade = (uint64_t)hi << 32 | lo;
+  }
+  *check = evade != ~0ull;
+  // king: squares k = 0..7 around it, then the castling path (king off the board: it cannot shield them)
+  const uint64_t noking = b.occ & ~b.my[KING];
+  bool safe = false;
+  {
+    int x = -1;
+    if (lane < 8) {
+      const int f = kf + dir_f(lane), r = kr + dir_r(lane);
+      if (on_board(f, r) && !has(b.mine, f * 8 + r)) x = f * 8 + r;
+    } else if (lane < 12 && (castling & 3)) {
+      x = lane == 8 ? 16 : lane == 9 ? 24 : lane == 10 ? 40 : 48;
+    }
+    if (x >= 0) safe = !attacked_bb(b, noking, b.op[PAWN], x);
+  }
+  const uint32_t ks = __ballot_sync(0xffffffffu, safe);
+
+  int n = 0;
+#pragma unroll 1
+  for (int q = 0; q < 2; q++) {
+    const int from = 2 * lane + q, f0 = from >> 3, r0 = from & 7;
+    // pin line of the piece on `from` (at most one direction)
+    uint64_t may = evade;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      const int ps = __shfl_sync(0xffffffffu, pinned, k);
+      const uint32_t lo = __shfl_sync(0xffffffffu, (uint32_t)line, k), hi = __shfl_sync(0xffffffffu, (uint32_t)(line >> 32), k);
+      if (ps == from) may &= (uint64_t)hi << 32 | lo;
+    }
+    if (!has(b.mine, from)) continue;
+    auto emit = [&](int to, int under) { mv[n++] = (int16_t)encode(from, to, under); };
+    if (has(b.my[PAWN], from)) {
+      if (r0 < 7 && !has(b.occ, from + 1)) {
+        if (has(may, from + 1)) {
+          emit(from + 1, -1);
+          if (r0 == 6) for (int u = 0; u < 3; u++) emit(from + 1, u);
+        }
+        if (r0 == 1 && !has(b.occ, from + 2) && has(may, from + 2)) emit(from + 2, -1);
+      }
+      for (int df = -1; df <= 1; df += 2) {
+        const int f = f0 + df, r = r0 + 1;
+        if (!on_board(f, r)) continue;
+        const int to = f * 8 + r;
+        const bool is_ep = ep >= 0 && to == ep && has(b.op[PAWN], to - 1) && !has(b.occ, to);
+        bool legal = false;
+        if (is_ep) {  // two pawns leave the rank: test the resulting position itself
+          const uint64_t cap = bit(to - 1);
+          legal = !attacked_bb(b, (b.occ & ~bit(from) & ~cap) | bit(to), b.op[PAWN] & ~cap, ksq);
+        } else if (has(b.occ, to) && !has(b.mine, to)) {
+          legal = has(may, to);
+        }
+        if (legal) {
+          emit(to, -1);
+          if (r0 == 6) for (int u = 0; u < 3; u++) emit(to, u);
+        }
+      }
+    } else if (has(b.my[KING], from)) {
+      for (int k = 0; k < 8; k++)
+        if (ks >> k & 1) emit(from + dir_f(k) * 8 + dir_r(k), -1);
+    } else if (has(b.my[KNIGHT], from)) {
+      for (int k = 0; k < 8; k++) {
+        const int f = f0 + kn_f(k), r = r0 + kn_r(k);
+        if (on_board(f, r) && !has(b.mine, f * 8 + r) && has(may, f * 8 + r)) emit(f * 8 + r, -1);
+      }
+    } else {
+      const int k0 = has(b.my[BISHOP], from) ? 4 : 0, k1 = has(b.my[ROOK], from) ? 4 : 8;
+      for (int k = k0; k < k1; k++) {
+        const int df = dir_f(k), dr = dir_r(k);
+        for (int f = f0 + df, r = r0 + dr; on_board(f, r); f += df, r += dr) {
+          const int to = f * 8 + r;
+          if (has(b.mine, to)) break;
+          if (has(may, to)) emit(to, -1);
+          if (has(b.occ, to)) break;
+        }
+      }
+    }
+  }
+  if (lane == 31 && !*check) {
+    if ((castling & 1) && has(b.my[ROOK], 0) && !(b.occ & (bit(8) | bit(16) | bit(24))) && ksq == 32 && (ks >> 8 & 3) == 3)
+      mv[n++] = 2364;
+    if ((castling & 2) && ksq == 32 && !(b.occ & (bit(40) | bit(48))) && has(b.my[ROOK], 56) && (ks >> 10 & 3) == 3)
+      mv[n++] = 2367;
+  }
+  return n;
+}
+
+__device__ __forceinline__ bool insufficient_bb(const Boards& b) {
+  const int n = __popcll(b.occ);
+  const int npr = __popcll(b.my[PAWN] | b.op[PAWN] | b.my[ROOK] | b.op[ROOK] | b.my[QUEEN] | b.op[QUEEN] | b.my[KING] | b.op[KING]) - 2;
+  const uint64_t bs = b.my[BISHOP] | b.op[BISHOP];
+  const int nb = __popcll(bs), nb_dark = __popcll(bs & 0xAA55AA55AA55AA55ull);
+  return n <= 2 || (n == 3 && npr == 0) || (n == nb + 2 && (nb_dark == nb || nb_dark == 0));
+}
+#endif
+
 // ------------------------------------------------------------------ observation
 
 // Compact form of the PGX observation (what the network needs), 528 bytes.

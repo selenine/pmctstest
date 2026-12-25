@@ -1,12 +1,13 @@
 // UCI engine: the CUDA transformer + GPU PMCTS (pmcts.cuh), one game tree.
 //
-// Search: the cohort pipeline (pmcts::Pipeline): cohorts of Particles particles with Cohorts of
-// them in flight, their new leaves evaluated in forwards of EvalBatch from a shared queue on
-// EvalStreams streams (Cohorts = 1: the paper's synchronous PMCTS), until the time or node budget
-// is used. The move is the argmax of the improved policy over visited root moves.
+// Search: continuous batching (pmcts::Flow): Particles particles in flight, each selecting, waiting
+// for its own evaluation and backing up independently. Leaves are evaluated as soon as an SM is free;
+// particles back up and are replaced as soon as MinBatch of them have landed. Sync = true: the
+// paper's synchronous PMCTS with N = Particles. The search runs until the time or node budget is
+// used; the move is the argmax of the improved policy over visited root moves.
 //
-// Options: Weights (checkpoint path), Particles (cohort size), Cohorts (in flight), EvalBatch,
-// EvalStreams, MaxNodes (tree capacity), MoveOverhead (ms), NNCache (log2 entries).
+// Options: Weights (checkpoint path), Particles (in flight), MinBatch, Workers (evaluating SMs), Sync,
+// MaxNodes (tree capacity), MoveOverhead (ms), NNCache (log2 entries).
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -24,10 +25,10 @@ using Clock = std::chrono::steady_clock;
 
 struct Engine {
   std::string weights = "weights.bin";
-  int particles = 64;   // cohort size      (5090, 1.17M net: ~500K evals/s, ~15K cohorts/s)
-  int cohorts = 8;      // cohorts in flight
-  int eval_batch = 128; // leaves per forward
-  int eval_streams = 4;
+  int particles = 512;  // in flight
+  int min_batch = 32;   // landed particles per round of backups and new selections
+  int workers = 0;      // SMs that evaluate (0: 15/16 of them; the rest work on the tree)
+  bool sync = false;
   long max_nodes = 0;   // tree capacity; 0: fill ~90% of the free VRAM
   int overhead_ms = 50;
   int nncache = 20;  // log2 entries
@@ -35,7 +36,7 @@ struct Engine {
   cudaStream_t st{};
   model::Model net;
   pmcts::Search search;
-  pmcts::Pipeline pipe;
+  pmcts::Flow flow;
   char* arena = nullptr;
   GameHist game;
   // tree reuse between moves: the position the current tree was searched from
@@ -53,18 +54,19 @@ struct Engine {
     CK(cudaStreamCreate(&st));
     CK(cudaDeviceSetLimit(cudaLimitStackSize, 8192));
     net.init(st, false);
+    model::infer_init(net);
     if (!net.load(weights.c_str(), false)) {
       std::cout << "info string cannot load weights '" << weights << "', using random init" << std::endl;
       net.init_params(1);
     }
     pmcts::Config cfg;
-    cfg.N = particles * cohorts;  // particle arrays for all cohorts in flight
+    cfg.N = particles;
     const int EC_PER = 64;  // average edges per node budget (legal moves average ~35)
     if (max_nodes <= 0) {   // nodes (double-buffered for re-rooting) + their edges
       size_t free_b, total_b;
       CK(cudaMemGetInfo(&free_b, &total_b));
       const double per_node = 2.0 * (sizeof(Pos) + 33) + 16 + EC_PER * 10.0 * 2;
-      const double reserve = 4e9;  // workspaces, NN cache, pipeline buffers
+      const double reserve = 4e9;  // NN cache, workspaces
       max_nodes = (long)std::max(1e6, std::min(30e6, (free_b - reserve) * 0.9 / per_node));
       std::cout << "info string tree capacity " << max_nodes << " nodes" << std::endl;
     }
@@ -78,16 +80,16 @@ struct Engine {
     d_v = dalloc<float>(1);
     d_labels = dalloc<int>(MAX_STEPS + 1);
     d_node = dalloc<int>(1);
-    // warm-up: the first use of each batch shape autotunes its GEMMs; do it outside the clock
+    // warm-up outside the clock: kernel loading, the round graphs of both node buffer sets
     game_init(game);
     CK(cudaMemcpy(search.T.games, &game, sizeof(GameHist), cudaMemcpyHostToDevice));
     search.begin();
-    pipe.init(search, particles, cohorts, eval_batch, eval_streams);
-    pipe.warmup();
-    for (int i = 0; i < 4 * cohorts; i++) pipe.step();
-    pipe.drain();
+    flow.init(search, particles, min_batch, sync, workers);
     std::vector<int> keep_all(1, 0);
-    search.reroot(keep_all);  // also warms up the re-rooting kernels
+    for (int k = 0; k < 2; k++) {
+      flow.run(4096);
+      search.reroot(keep_all);
+    }
     CK(cudaDeviceSynchronize());
     have_tree = false;
     ready = true;
@@ -177,9 +179,8 @@ struct Engine {
     tree_moves = moves;
     have_tree = true;
     if (reused_nodes > 1) std::cout << "info string reused " << reused_nodes << " nodes" << std::endl;
-    const long evals0 = pipe.evals(), sims0 = pipe.sims;
+    const long evals0 = flow.evals(), sims0 = flow.sims(), rounds0 = (long)flow.rounds;
     trav0 = traversed();
-    int iters = 0;
     int nlegal = 0;
     {
       int16_t mv[MAX_MOVES];
@@ -187,29 +188,26 @@ struct Engine {
     }
     auto elapsed_ms = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
     double last_info = 0;
+    if (nlegal > 1) flow.start();
     while (nlegal > 1 && !stop) {
-      pipe.step();
-      iters++;
-      if (nodes > 0 && pipe.trav_known >= trav0 + (unsigned long long)nodes) break;  // nodes = traversed
+      flow.step();
+      if (nodes > 0 && flow.ctl->trav >= trav0 + (unsigned long long)nodes) break;  // nodes = traversed
       const double el = elapsed_ms();
       if (!infinite && el >= budget_ms) break;
-      if (iters % 16 == 0) {
-        int full = 0;
-        CK(cudaMemcpyAsync(&full, search.T.full, 4, cudaMemcpyDeviceToHost, st));
-        CK(cudaStreamSynchronize(st));
-        if (full) break;
-      }
+      if (flow.ctl->full) break;
       if (el - last_info > 1000) {
-        report(pipe.evals() - evals0, pipe.sims - sims0, el);
+        report(flow.evals() - evals0, flow.sims() - sims0, el);
         last_info = el;
       }
     }
-    pipe.drain();
+    flow.finish();
     while (infinite && !stop) std::this_thread::sleep_for(std::chrono::milliseconds(2));
     pmcts::choose_k<<<1, 32, 0, st>>>(search.T, search.C, 0, 0, d_action, d_v, nullptr);
     int a;
     CK(cudaMemcpy(&a, d_action, 4, cudaMemcpyDeviceToHost));
-    report(pipe.evals() - evals0, pipe.sims - sims0, elapsed_ms());
+    report(flow.evals() - evals0, flow.sims() - sims0, elapsed_ms());
+    if (getenv("PMCTS_VERBOSE"))
+      std::cout << "info string rounds " << flow.rounds - rounds0 << std::endl;
     std::cout << "bestmove " << to_uci(game.cur, a) << std::endl;
   }
 
@@ -237,6 +235,8 @@ struct Engine {
 
 int main() {
   std::ios::sync_with_stdio(false);
+  setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);  // one hardware queue per stream
+  setenv("CUDA_MODULE_LOADING", "EAGER", 0);  // no kernel loading while the workers are resident
   Engine eng;
   if (const char* w = getenv("PMCTS_WEIGHTS")) eng.weights = w;
   std::string line;
@@ -254,9 +254,9 @@ int main() {
       std::cout << "id name PMCTS-CUDA\nid author pmctstest\n"
                 << "option name Weights type string default " << eng.weights << "\n"
                 << "option name Particles type spin default " << eng.particles << " min 1 max 1024\n"
-                << "option name Cohorts type spin default " << eng.cohorts << " min 1 max 64\n"
-                << "option name EvalBatch type spin default " << eng.eval_batch << " min 32 max 4096\n"
-                << "option name EvalStreams type spin default " << eng.eval_streams << " min 1 max 8\n"
+                << "option name MinBatch type spin default " << eng.min_batch << " min 1 max 1024\n"
+                << "option name Workers type spin default " << eng.workers << " min 0 max 1024\n"
+                << "option name Sync type check default " << (eng.sync ? "true" : "false") << "\n"
                 << "option name MaxNodes type spin default " << eng.max_nodes << " min 0 max 50000000\n"
                 << "option name MoveOverhead type spin default " << eng.overhead_ms << " min 0 max 5000\n"
                 << "option name NNCache type spin default " << eng.nncache << " min 0 max 24\n"
@@ -268,13 +268,13 @@ int main() {
       for (; i < tok.size() && tok[i] != "value"; i++) name += (name.empty() ? "" : " ") + tok[i];
       for (i++; i < tok.size(); i++) value += (value.empty() ? "" : " ") + tok[i];
       if (eng.ready && (name == "Weights" || name == "Particles" || name == "MaxNodes" || name == "NNCache" ||
-                        name == "Cohorts" || name == "EvalBatch" || name == "EvalStreams")) {
+                        name == "MinBatch" || name == "Sync" || name == "Workers")) {
         std::cout << "info string option " << name << " must be set before the first search" << std::endl;
       } else if (name == "Weights") eng.weights = value;
       else if (name == "Particles") eng.particles = std::stoi(value);
-      else if (name == "Cohorts") eng.cohorts = std::stoi(value);
-      else if (name == "EvalBatch") eng.eval_batch = std::stoi(value);
-      else if (name == "EvalStreams") eng.eval_streams = std::stoi(value);
+      else if (name == "MinBatch") eng.min_batch = std::stoi(value);
+      else if (name == "Workers") eng.workers = std::stoi(value);
+      else if (name == "Sync") eng.sync = value == "true";
       else if (name == "MaxNodes") eng.max_nodes = std::stol(value);
       else if (name == "MoveOverhead") eng.overhead_ms = std::stoi(value);
       else if (name == "NNCache") eng.nncache = std::stoi(value);

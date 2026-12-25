@@ -1,11 +1,11 @@
 // Model checks against JAX (tools/model_parity.py) and throughput benchmark.
 //   test_model --layout DIR   write DIR/layout.txt (parameter names, shapes, offsets)
 //   test_model DIR            forward + loss + backward on DIR's params/batch; writes c_*.bin
-//   test_model --bench        inference / training throughput
+//   test_model --bench        inference / training throughput (--bench-inf [B]: inference only)
 #include <chrono>
 #include <string>
 #include <vector>
-#include "fused.cuh"
+#include "netk.cuh"
 
 using namespace model;
 
@@ -58,11 +58,13 @@ int main(int argc, char** argv) {
   CK(cudaStreamCreate(&st));
   Model m;
   m.init(st, true);
+  infer_init(m);
 
   if (a1 == "--bench" || a1 == "--bench-inf") {
     m.init_params(1);
-    for (int B : {256, 1024, 4096, 16384}) {
-      if (a1 == "--bench-inf" && B != 16384) continue;
+    std::vector<int> sizes = {256, 1024, 4096, 16384};
+    if (a1 == "--bench-inf") sizes = {argc > 2 ? atoi(argv[2]) : 16384};
+    for (int B : sizes) {
       Work w;
       char* arena = dalloc<char>(Work::bytes(B, false, true));
       w.carve(arena, B, false, true);
@@ -71,8 +73,11 @@ int main(int argc, char** argv) {
       float* dobs = dalloc<float>(obs.size());
       CK(cudaMemcpy(dobs, obs.data(), obs.size() * 4, cudaMemcpyHostToDevice));
       encode_obs_float_k<<<cdiv((long)B * T * NFP, 256), 256, 0, st>>>(dobs, B, w.obs);
-      for (int fused = 0; fused < 2; fused++) {
-        auto fwd = [&]() { fused ? forward_infer(m, w, B) : forward(m, w, B); };
+      chess::ObsC* cobs = dalloc<chess::ObsC>(B);
+      CK(cudaMemset(cobs, 0, sizeof(chess::ObsC) * B));
+      const char* names[] = {"reference", "net kernel"};
+      for (int path = 0; path < 2; path++) {
+        auto fwd = [&]() { path ? forward_infer(m, w, B, st, cobs) : forward(m, w, B); };
         fwd();
         CK(cudaStreamSynchronize(st));
         const int it = B >= 4096 ? 10 : 50;
@@ -80,10 +85,19 @@ int main(int argc, char** argv) {
         for (int i = 0; i < it; i++) fwd();
         CK(cudaStreamSynchronize(st));
         const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / it;
-        printf("inference %s B=%5d: %7.2f ms  %9.0f pos/s\n", fused ? "fused    " : "reference", B, dt * 1e3, B / dt);
+        printf("inference %-10s B=%5d: %7.3f ms  %9.0f pos/s\n", names[path], B, dt * 1e3, B / dt);
       }
+#ifdef NK_PROF
+      {
+        unsigned long long pr[32];
+        CK(cudaMemcpyFromSymbol(pr, nk_prof, sizeof(pr)));
+        const char* nm[] = {"", "embed", "ln1", "pos: P", "pos: up", "", "pos: conv", "qkv", "attn", "out", "ln2", "up", "down"};
+        for (int i = 1; i <= 12; i++) printf("  %-10s %8.0f cycles\n", nm[i], pr[i] / (B >= 4096 ? 11.0 : 51.0));
+      }
+#endif
       CK(cudaFree(arena));
       CK(cudaFree(dobs));
+      CK(cudaFree(cobs));
     }
     for (int B : {1024, 2048}) {
       if (a1 == "--bench-inf") break;
@@ -151,12 +165,13 @@ int main(int argc, char** argv) {
   CK(cudaMemcpy(gr.data(), m.G, lay.total * 4, cudaMemcpyDeviceToHost));
   write_file(dir + "/c_grads.bin", gr.data(), lay.total * 4);
   printf("pol_loss %.5f entropy %.5f val_loss %.5f\n", hs[0], hs[1], hs[2]);
-  {  // fused inference path (bf16 residual) on the same batch
+  {  // inference path (netk.cuh) on the same batch
     Work wi;
-    char* ar = dalloc<char>(Work::bytes(B, false));
-    wi.carve(ar, B, false);
+    char* ar = dalloc<char>(Work::bytes(B, false, true));
+    wi.carve(ar, B, false, true);
     encode_obs_float_k<<<cdiv((long)B * T * NFP, 256), 256, 0, st>>>(dobs, B, wi.obs);
-    forward_infer(m, wi, B);
+    forward_infer(m, wi, B, st, nullptr);
+    infer_heads(m, wi, B, st);
     CK(cudaStreamSynchronize(st));
     CK(cudaMemcpy(h.data(), wi.pol, (size_t)B * NA * 4, cudaMemcpyDeviceToHost));
     write_file(dir + "/c_pol_inf.bin", h.data(), (size_t)B * NA * 4);

@@ -40,7 +40,7 @@ IN_FEATURES = 119
 
 @dataclass(frozen=True)
 class ModelConfig:
-    # must match the CUDA build (cuda/Makefile D, L; heads of 32): 128 x 4 layers = 1.17M params
+    # must match the CUDA build (cuda/model.cuh D, Makefile L; heads of 32): 128 x 4 layers = 1.17M params
     d_model: int = 128
     n_layers: int = 4
     n_heads: int = 4

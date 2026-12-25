@@ -19,20 +19,17 @@
 
 namespace model {
 
-// Model size: build with make D=... L=... (must match train/model.py ModelConfig for the JAX tools).
-#ifndef PMCTS_D
-#define PMCTS_D 128
-#endif
+// Model depth: build with make L=... (width and depth must match train/model.py ModelConfig for the JAX
+// tools). The width is fixed: the inference kernel (netk.cuh) is laid out for it.
 #ifndef PMCTS_L
 #define PMCTS_L 4
 #endif
-constexpr int D = PMCTS_D, L = PMCTS_L, DH = 32, H = D / DH, NP = DH / 2, PA = NP / 2, DM = 2 * D, RK = 16;
+constexpr int D = 128, L = PMCTS_L, DH = 32, H = D / DH, NP = DH / 2, PA = NP / 2, DM = 2 * D, RK = 16;
 constexpr int T = 66, NSQ = 64, NA = 4672, NF = 119, NFP = 128;
 constexpr int NPOS = RK + H + 2 * H;  // [omega_down | phase_gate | decay_gate] columns
 constexpr int DK = D / 128;           // float4 chunks per lane in the warp-per-row kernels
 constexpr int DP = D / 32;            // 32-wide column parts
 constexpr int PT = H * NP;            // phase channels = threads of pos_fwd_k / pos_bwd_k
-static_assert(D % 128 == 0 && D <= 256, "D: 128 or 256 (kernels specialise on these)");
 static_assert(NPOS % 4 == 0, "NPOS");
 static_assert(PT >= 32 + 2 * H && PT <= 1024, "pos kernels: thread layout");
 constexpr float LN_EPS = 1e-6f;
@@ -113,9 +110,8 @@ struct Derived {
   bf16* out[L];          // [D, D]
   bf16* up[L];           // [D, DM]
   bf16* down[L];         // [DM, D]
-  bf16* outT[L];         // [D, D] transposed (fused inference GEMMs)
-  bf16* downT[L];        // [D, DM] transposed
   float* wpos[L];        // [D, NPOS] fp32
+  float *polT, *valT;    // [NA, D], [3, D] fp32: transposed heads (inference evaluates legal moves only)
   bf16* embed_b;         // bf16 bias copies for the fused cublasLt epilogues
   bf16* qkv_b[L];
   bf16* out_b[L];
@@ -152,12 +148,10 @@ __global__ void cast_bf16_k(const float* src, bf16* dst, long n, long n_src) {
   if (i < n) dst[i] = __float2bfloat16(i < n_src ? src[i] : 0.f);
 }
 
-// src [K, N] fp32 -> dst [N, K] bf16
-__global__ void transpose_bf16_k(const float* __restrict__ src, bf16* __restrict__ dst, int K, int N) {
+// src [K, N] fp32 -> dst [N, K] fp32
+__global__ void transpose_f32_k(const float* __restrict__ src, float* __restrict__ dst, int K, int N) {
   const long i = blockIdx.x * (long)blockDim.x + threadIdx.x;
-  if (i >= (long)K * N) return;
-  const int n = (int)(i / K), k = (int)(i % K);
-  dst[i] = __float2bfloat16(src[(long)k * N + n]);
+  if (i < (long)K * N) dst[i] = src[(i % K) * N + i / K];
 }
 
 __global__ void build_wpos_k(const float* od, const float* pg, const float* dg, float* w) {
@@ -842,8 +836,7 @@ __global__ void __launch_bounds__(32 * AR_WARPS) attn_fwd_reg_k(const bf16* __re
 // and are reduced with shuffles.
 constexpr int LP_ROWS = 40, LP_COLS_W = 32 / DP, LP_THREADS = 32 * ((NPOS + LP_COLS_W - 1) / LP_COLS_W),
               LP_HLD = DP * 33;
-template <class XT>
-__global__ void __launch_bounds__(LP_THREADS) ln_pos_fwd_k(const XT* x, const bf16* __restrict__ y, XT* xo, int R,
+__global__ void __launch_bounds__(LP_THREADS) ln_pos_fwd_k(const float* x, const bf16* __restrict__ y, float* xo, int R,
                                                            const float* __restrict__ g, const float* __restrict__ bta,
                                                            float s, const float* __restrict__ wpos, bf16* hb,
                                                            float* mean_o, float* rstd_o, float* rn_o, float* P) {
@@ -857,18 +850,12 @@ __global__ void __launch_bounds__(LP_THREADS) ln_pos_fwd_k(const XT* x, const bf
 #pragma unroll
     for (int k = 0; k < DK; k++) {
       const int cc = k * 128 + lane * 4;
-      if constexpr (std::is_same_v<XT, float>) {
-        v[k] = *(const float4*)(x + (long)row * D + cc);
-      } else {
-        const __nv_bfloat162* xx = (const __nv_bfloat162*)(x + (long)row * D + cc);
-        const float2 a = __bfloat1622float2(xx[0]), b2 = __bfloat1622float2(xx[1]);
-        v[k] = make_float4(a.x, a.y, b2.x, b2.y);
-      }
-      if (y) {  // fp32 residual only (training path)
+      v[k] = *(const float4*)(x + (long)row * D + cc);
+      if (y) {
         const __nv_bfloat162* yy = (const __nv_bfloat162*)(y + (long)row * D + cc);
         const float2 a = __bfloat1622float2(yy[0]), b2 = __bfloat1622float2(yy[1]);
         v[k].x += a.x; v[k].y += a.y; v[k].z += b2.x; v[k].w += b2.y;
-        if constexpr (std::is_same_v<XT, float>) *(float4*)(xo + (long)row * D + cc) = v[k];
+        *(float4*)(xo + (long)row * D + cc) = v[k];
       }
     }
     float sum = 0.f, sq = 0.f;
@@ -1494,6 +1481,8 @@ struct Model {
   float* embgrad = nullptr;   // [NFP, D] scratch
   float* scratch = nullptr;   // device scalars
   Gemm gemm;
+  void (*on_refresh)(Model&) = nullptr;  // netk.cuh: repacks the inference kernel's weights
+  void* netk = nullptr;                  // its NetW (host)
   cudaStream_t st = 0;
   long step = 0;
 
@@ -1517,10 +1506,11 @@ struct Model {
       decay = dalloc<uint8_t>(lay.total);
       CK(cudaMemcpy(decay, dm.data(), lay.total, cudaMemcpyHostToDevice));
     }
-    const size_t nb = (size_t)NFP * D + D + L * ((size_t)D * 3 * D + D * D + D * DM + DM * D + 3 * D + D + DM + D) +
-                      (size_t)L * (D * D + DM * D);
+    const size_t nb = (size_t)NFP * D + D + L * ((size_t)D * 3 * D + D * D + D * DM + DM * D + 3 * D + D + DM + D);
     dvbuf = dalloc<bf16>(nb);
     wposbuf = dalloc<float>((size_t)L * D * NPOS);
+    dv.polT = dalloc<float>((size_t)(NA + 3) * D);
+    dv.valT = dv.polT + (size_t)NA * D;
     wposgrad = dalloc<float>((size_t)D * NPOS);
     embgrad = dalloc<float>((size_t)NFP * D);
     CK(cudaFuncSetAttribute(attn_bwd_k, cudaFuncAttributeMaxDynamicSharedMemorySize, ATTN_BWD_SMEM));
@@ -1539,8 +1529,6 @@ struct Model {
       dv.out[l] = q; q += D * D;
       dv.up[l] = q; q += D * DM;
       dv.down[l] = q; q += DM * D;
-      dv.outT[l] = q; q += D * D;
-      dv.downT[l] = q; q += DM * D;
       dv.wpos[l] = wposbuf + (size_t)l * D * NPOS;
     }
   }
@@ -1561,10 +1549,11 @@ struct Model {
       cast(x.out_k, dv.out[l], (long)D * D);
       cast(x.up_k, dv.up[l], (long)D * DM);
       cast(x.down_k, dv.down[l], (long)DM * D);
-      transpose_bf16_k<<<cdiv(D * D, 256), 256, 0, st>>>(p(x.out_k), dv.outT[l], D, D);
-      transpose_bf16_k<<<cdiv(DM * D, 256), 256, 0, st>>>(p(x.down_k), dv.downT[l], DM, D);
       build_wpos_k<<<cdiv(D * NPOS, 256), 256, 0, st>>>(p(x.od_k), p(x.pg_k), p(x.dg_k), dv.wpos[l]);
     }
+    transpose_f32_k<<<cdiv((long)NA * D, 256), 256, 0, st>>>(p(lay.pol_k), dv.polT, D, NA);
+    transpose_f32_k<<<cdiv(3 * D, 256), 256, 0, st>>>(p(lay.val_k), dv.valT, D, 3);
+    if (on_refresh) on_refresh(*this);
     CK(cudaGetLastError());
   }
 
@@ -1608,9 +1597,10 @@ struct Work {
   float* hf;                                  // [R, D] scratch
   bf16* a;                                    // [R, DM] scratch (gelu output)
   bf16* yb;                                   // [R, D] scratch (sub-block outputs before the residual add)
-  // fused inference path (fused.cuh): bf16 residual, compact VAL/POL rows of the last layer
-  bf16 *xb, *og, *xg, *hg, *ag;
-  float* xfs;
+  // inference (netk.cuh), rows VAL (even) / POL (odd) [2B, D]: last attention output, residual before the
+  // last MLP, final residual
+  __half* og;
+  float *xgf, *xfs;
   // backward scratch (train)
   float *dx, *dh, *dP, *cvec, *dphi, *dlam, *dpol, *dwdl;
   bf16 *dxb, *da, *dob, *dqkv;
@@ -1620,8 +1610,8 @@ struct Work {
   __half* pval;
   int8_t* z;
 
-  // train: activations for backward (forward + backward). Inference: the fused path (fused.cuh)
-  // only; ref adds the buffers of the unfused fp32-residual inference path (forward(), for checks).
+  // train: activations for backward (forward + backward). Inference needs only og, xgf, xfs (netk.cuh);
+  // ref adds the buffers of forward() without gradients (checks, benchmarks).
   static size_t bytes(int B, bool train, bool ref = false) {
     Work w;
     return w.carve(nullptr, B, train, ref);
@@ -1631,7 +1621,7 @@ struct Work {
     Bmax = B;
     train = tr;
     const size_t R = (size_t)B * T, Ls = tr ? L : 1;
-    const size_t U = tr || ref;  // 0: buffer not used by the fused inference path
+    const size_t U = tr || ref;  // 0: buffer not used by the inference kernel
     size_t off = 0;
     auto take = [&](auto*& ptr, size_t n) {
       using P = std::remove_reference_t<decltype(*ptr)>;
@@ -1639,25 +1629,23 @@ struct Work {
       ptr = base ? (P*)(base + off) : nullptr;
       off += n * sizeof(P);
     };
-    take(obs, R * NFP);
-    take(pol, (size_t)B * NA);
-    take(wdl, (size_t)B * 3);
+    take(obs, U * R * NFP);
+    take(pol, U * (size_t)B * NA);
+    take(wdl, U * (size_t)B * 3);
     take(xs, U * (tr ? 2 * L + 1 : 1) * R * D);
     take(mean1, U * Ls * R); take(rstd1, U * Ls * R); take(mean2, U * Ls * R); take(rstd2, U * Ls * R);
-    take(rn, Ls * R);
-    take(h1, Ls * R * D); take(h2, Ls * R * D);
-    take(Pp, Ls * R * NPOS);
+    take(rn, U * Ls * R);
+    take(h1, U * Ls * R * D); take(h2, U * Ls * R * D);
+    take(Pp, U * Ls * R * NPOS);
     take(phi, U * Ls * B * NSQ * H * NP); take(lam, U * Ls * B * NSQ * 2 * H);
-    take(qkv, Ls * R * 3 * D);
-    take(o, Ls * R * D);
+    take(qkv, U * Ls * R * 3 * D);
+    take(o, U * Ls * R * D);
     take(lse, tr ? (size_t)L * B * H * T : 0);
     take(u, U * Ls * R * DM);
     take(hf, U * R * D);
-    take(a, R * DM);
-    take(yb, R * D);
-    take(xb, tr ? 0 : R * D);
-    take(og, (size_t)2 * B * D); take(xg, (size_t)2 * B * D); take(hg, (size_t)2 * B * D);
-    take(ag, (size_t)2 * B * DM); take(xfs, (size_t)2 * B * D);
+    take(a, U * R * DM);
+    take(yb, U * R * D);
+    take(og, (size_t)2 * B * D); take(xfs, (size_t)2 * B * D); take(xgf, (size_t)2 * B * D);
     if (tr) {
       take(dx, R * D); take(dh, R * D); take(dP, R * NPOS); take(cvec, R);
       take(dphi, (size_t)B * NSQ * H * NP); take(dlam, (size_t)B * NSQ * 2 * H);

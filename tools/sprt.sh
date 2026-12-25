@@ -7,8 +7,8 @@
 #   SF_THREADS Stockfish threads           (default 1)
 #   SF_ELO     if set, UCI_LimitStrength + UCI_Elo (full strength otherwise)
 #   TC         fastchess time control      (default 10+0.1)
-#   PARTICLES  engine cohort size          (default: the engine's, 64)
-#   COHORTS    engine cohorts in flight    (default: the engine's, 8)
+#   PARTICLES  engine particles in flight  (default: the engine's, 512)
+#   MINBATCH   engine particles per backup (default: the engine's, 32)
 #   OPENINGS   EPD/PGN opening book        (default: none = every game from the start position)
 #   ELO0/ELO1  SPRT bounds                 (default 0 / 10, alpha = beta = 0.05)
 #   ROUNDS     maximum rounds (2 games each, colors swapped)   (default 10000)
@@ -37,8 +37,8 @@ RUN="runs/sprt-$(date +%m%d-%H%M)"
 PGN="$RUN.pgn"
 ENG_OPTS=(option.Weights="$(realpath "$WEIGHTS")")
 [ -n "${PARTICLES:-}" ] && ENG_OPTS+=(option.Particles="$PARTICLES")
-[ -n "${COHORTS:-}" ] && ENG_OPTS+=(option.Cohorts="$COHORTS")
-echo "PMCTS (${PARTICLES:-64} x ${COHORTS:-8}, $WEIGHTS) vs Stockfish (${SF_THREADS:-1} thread(s)${SF_ELO:+, Elo $SF_ELO}), tc $TC -> $PGN"
+[ -n "${MINBATCH:-}" ] && ENG_OPTS+=(option.MinBatch="$MINBATCH")
+echo "PMCTS (${PARTICLES:-512} in flight, $WEIGHTS) vs Stockfish (${SF_THREADS:-1} thread(s)${SF_ELO:+, Elo $SF_ELO}), tc $TC -> $PGN"
 exec "$FASTCHESS" \
   -engine cmd="$PWD/cuda/build/uci" name=pmcts "${ENG_OPTS[@]}" \
   -engine cmd="$STOCKFISH" name=stockfish "${SF_OPTS[@]}" \
